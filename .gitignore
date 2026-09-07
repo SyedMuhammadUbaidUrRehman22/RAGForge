@@ -1,0 +1,31 @@
+# Python environments and caches
+.venv/
+.python/
+.uv-cache/
+.tools/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.coverage
+htmlcov/
+
+# Build outputs
+build/
+dist/
+*.egg-info/
+
+# Local configuration and data
+.env
+!.env.example
+.dagster/
+data/
+logs/
+IMPLEMENTATION_PLAN.md
+# Editors and operating systems
+.idea/
+.vscode/
+.DS_Store
+Thumbs.db
+uv-install.ps1
