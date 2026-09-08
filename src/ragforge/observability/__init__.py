@@ -1,0 +1,50 @@
+"""Structured logging, request context, and baseline metrics."""
+
+import logging
+from uuid import UUID, uuid4
+
+import structlog
+from prometheus_client import CONTENT_TYPE_LATEST, Counter, Histogram, generate_latest
+from structlog.contextvars import bind_contextvars, clear_contextvars, merge_contextvars
+
+STAGE_RUNS = Counter("ragforge_stage_runs_total", "Pipeline stage executions", ("stage", "status"))
+STAGE_DURATION = Histogram("ragforge_stage_duration_seconds", "Pipeline stage duration", ("stage",))
+
+
+def configure_logging(level: str = "INFO") -> None:
+    """Configure JSON logging once at process startup."""
+
+    structlog.configure(
+        processors=[
+            merge_contextvars,
+            structlog.processors.add_log_level,
+            structlog.processors.TimeStamper(fmt="iso", utc=True),
+            structlog.processors.JSONRenderer(),
+        ],
+        wrapper_class=structlog.make_filtering_bound_logger(getattr(logging, level.upper())),
+    )
+
+
+def bind_run_context(
+    correlation_id: UUID | None = None, run_id: UUID | None = None
+) -> tuple[UUID, UUID]:
+    """Create or bind IDs propagated across one pipeline run."""
+
+    correlation_id = correlation_id or uuid4()
+    run_id = run_id or uuid4()
+    clear_contextvars()
+    bind_contextvars(correlation_id=str(correlation_id), run_id=str(run_id))
+    return correlation_id, run_id
+
+
+def record_stage(stage: str, status: str, duration_seconds: float) -> None:
+    """Record the minimum useful stage metrics."""
+
+    STAGE_RUNS.labels(stage=stage, status=status).inc()
+    STAGE_DURATION.labels(stage=stage).observe(duration_seconds)
+
+
+def metrics_response() -> tuple[bytes, str]:
+    """Return the Prometheus exposition body and content type."""
+
+    return generate_latest(), CONTENT_TYPE_LATEST

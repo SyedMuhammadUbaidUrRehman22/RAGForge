@@ -9,22 +9,44 @@ See [RAGForge_Blueprint.md](RAGForge_Blueprint.md) for the project blueprint and
 
 ## Development environment
 
-The repository uses Python 3.12 and a project-local virtual environment.
+The repository uses Python 3.12, uv, Docker Compose, PostgreSQL, MinIO, and
+Qdrant for its M0 baseline.
 
-Activate it in PowerShell:
+## Clean checkout
+
+From PowerShell:
+
+```powershell
+Copy-Item .env.example .env
+uv sync --extra dev --locked
+docker compose up -d --wait
+uv run alembic upgrade head
+uv run ruff format --check src tests migrations
+uv run ruff check src tests migrations
+uv run mypy
+uv run pytest tests/unit
+$env:RAGFORGE_TEST_DATABASE_URL = "postgresql+psycopg://ragforge:ragforge_dev@localhost:5432/ragforge"
+uv run pytest tests/integration
+```
+
+The migration command is safe to run again after the database reaches the
+current revision. Stop local services with `docker compose down`; named volumes
+remain intact.
+
+To use the existing project-local environment instead:
 
 ```powershell
 .\.venv\Scripts\Activate.ps1
 ragforge version
 ```
 
-Install or restore every locked dependency group with the project-local uv
+Install or restore the development dependency group with the project-local uv
 binary:
 
 ```powershell
-.\.tools\uv\uv.exe sync --all-extras
+.\.tools\uv\uv.exe sync --extra dev --locked
 ```
 
-Use `uv.lock` for reproducible development and CI installations. PostgreSQL,
-MinIO, Qdrant, Redpanda, and the observability services will be supplied through
-Docker Compose as their implementation milestones begin.
+Use `uv.lock` for reproducible development and CI installations. See
+[docs/architecture.md](docs/architecture.md), [docs/contracts.md](docs/contracts.md),
+and [docs/adrs](docs/adrs) for the M0 design baseline.

@@ -1,0 +1,60 @@
+# Development Log
+
+## 2026-09-08 - Docker and PostgreSQL validation
+
+- Host: Microsoft Windows 10.0.26200.9278
+- Docker Desktop: Docker Engine 29.7.2 (`a7dcaa6`), Compose v5.5.0
+- Docker context: `desktop-linux`
+- Server: Linux x86_64 on WSL2 (`6.18.33.2-microsoft-standard-WSL2`), 8 CPUs,
+  5.672 GiB memory, overlayfs, cgroup v2
+- PostgreSQL image: `postgres:17`
+- Container: `ragforge-postgres`, running on host port `5432`
+- Database/user: `ragforge` / `ragforge`
+- Persistent volume: `ragforge_postgres_data`
+
+The first multiline `docker run` attempt failed because PowerShell backticks were
+entered in Command Prompt, where they are not line-continuation characters. The
+equivalent one-line command succeeded:
+
+```cmd
+docker run -d --name ragforge-postgres -e POSTGRES_USER=ragforge -e POSTGRES_PASSWORD=ragforge_dev -e POSTGRES_DB=ragforge -p 5432:5432 -v ragforge_postgres_data:/var/lib/postgresql/data postgres:17
+```
+
+Validation:
+
+```text
+docker ps
+CONTAINER ID   IMAGE         STATUS              PORTS                                         NAMES
+c0ad67519c00   postgres:17   Up About a minute   0.0.0.0:5432->5432/tcp, [::]:5432->5432/tcp   ragforge-postgres
+
+docker exec -it ragforge-postgres psql -U ragforge -d ragforge
+psql (17.11 (Debian 17.11-1.pgdg13+2))
+
+ragforge=# SELECT version();
+PostgreSQL 17.11 (Debian 17.11-1.pgdg13+2) on x86_64-pc-linux-gnu,
+compiled by gcc (Debian 14.2.0-19) 14.2.0, 64-bit
+```
+
+## 2026-09-08 - M0 engineering baseline
+
+Implemented typed settings, deterministic identity helpers, version-one Pydantic
+contracts, structured JSON logging, correlation/run IDs, Prometheus stage
+metrics, PostgreSQL migration `0001`, ADR-001 through ADR-006, architecture and
+contract documentation, Docker Compose health checks, and GitHub Actions CI.
+
+Validation evidence:
+
+```text
+ruff format --check         source, test, and migration files formatted
+ruff check                  passed
+mypy                        15 source files passed
+pytest tests/unit           4 passed
+pytest tests/integration    1 passed
+alembic current             0001 (head)
+docker compose config       passed
+MinIO                       healthy
+Qdrant                      healthy
+```
+
+The migration integration test applied the head revision twice and verified
+that PostgreSQL rejects duplicate `(document_id, content_sha256)` versions.
