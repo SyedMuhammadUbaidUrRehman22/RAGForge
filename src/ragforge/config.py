@@ -3,7 +3,7 @@
 from functools import lru_cache
 from typing import Literal
 
-from pydantic import SecretStr
+from pydantic import Field, SecretStr
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
@@ -17,6 +17,9 @@ class Settings(BaseSettings):
     minio_endpoint: str = "localhost:9000"
     minio_access_key: str = "ragforge"
     minio_secret_key: SecretStr = SecretStr("ragforge_dev_secret")
+    minio_secure: bool = False
+    bronze_bucket: str = "ragforge-bronze"
+    max_document_bytes: int = Field(default=100 * 1024 * 1024, gt=0)
     qdrant_url: str = "http://localhost:6333"
     log_level: Literal["DEBUG", "INFO", "WARNING", "ERROR", "CRITICAL"] = "INFO"
 

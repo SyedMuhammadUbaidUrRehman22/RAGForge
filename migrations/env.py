@@ -1,18 +1,18 @@
 """Alembic migration environment."""
 
-import os
 from logging.config import fileConfig
 
 from alembic import context
 from sqlalchemy import engine_from_config, pool
 
+from ragforge.config import get_settings
+
 config = context.config
 if config.config_file_name:
     fileConfig(config.config_file_name)
 
-database_url = os.getenv("RAGFORGE_DATABASE_URL")
-if database_url:
-    config.set_main_option("sqlalchemy.url", database_url)
+if not config.attributes.get("connection"):
+    config.set_main_option("sqlalchemy.url", get_settings().database_url.replace("%", "%%"))
 
 
 def run_migrations_offline() -> None:
@@ -22,6 +22,11 @@ def run_migrations_offline() -> None:
 
 
 def run_migrations_online() -> None:
+    if connection := config.attributes.get("connection"):
+        context.configure(connection=connection)
+        with context.begin_transaction():
+            context.run_migrations()
+        return
     connectable = engine_from_config(
         config.get_section(config.config_ini_section, {}),
         prefix="sqlalchemy.",

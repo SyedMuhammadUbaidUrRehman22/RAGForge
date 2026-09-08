@@ -58,3 +58,29 @@ Qdrant                      healthy
 
 The migration integration test applied the head revision twice and verified
 that PostgreSQL rejects duplicate `(document_id, content_sha256)` versions.
+
+## 2026-09-08 - M1 ingestion implementation and local validation
+
+Implemented filesystem and multipart-upload ingestion for Markdown, HTML, PDF,
+and TXT, streaming SHA-256 snapshots, content-addressed MinIO objects, transactional
+version/current-pointer updates, per-document concurrency locks, soft deletion,
+durable run/attempt measurements, CLI commands, and document/health/metrics APIs.
+Added migration `0002` for byte counts, duration, outcomes, and current-version
+ownership. Alembic now reads application settings and honors explicit integration
+test connections. CI starts MinIO and runs ingestion tests as well as schema tests.
+
+Local verification:
+
+- Ruff formatting/lint and strict mypy passed.
+- 16 tests passed: 6 unit and 10 live PostgreSQL/MinIO integration tests.
+- Tests use unique schemas/buckets and clean up only their own test resources.
+- Verified repeated/changed/reverted content, concurrent duplicate requests,
+  deletion/reactivation, upload and database commit failures, orphan-object retry,
+  source changes during ingestion, size limits, version ownership, CLI, and API.
+- Development database upgraded from `0001` to `0002 (head)` successfully.
+- Third-party TestClient/httpx and AnyIO deprecation warnings remain; no new
+  dependency was added solely to suppress them.
+
+Remote CI has not been run for these uncommitted M1 changes. The API is local-only;
+crash-abandoned run reconciliation remains M6 work. See `docs/ingestion.md` for
+commands and retry/storage semantics.

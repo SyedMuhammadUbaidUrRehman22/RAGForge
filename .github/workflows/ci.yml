@@ -23,6 +23,7 @@ jobs:
           --health-retries 10
     env:
       RAGFORGE_TEST_DATABASE_URL: postgresql+psycopg://ragforge:ragforge_dev@localhost:5432/ragforge_test
+      RAGFORGE_TEST_MINIO_ENDPOINT: localhost:9000
     steps:
       - uses: actions/checkout@v4
       - uses: astral-sh/setup-uv@v6
@@ -36,4 +37,5 @@ jobs:
       - run: uv run ruff check src tests migrations
       - run: uv run mypy
       - run: uv run pytest tests/unit
+      - run: docker compose up -d --wait minio
       - run: uv run pytest tests/integration

@@ -26,6 +26,7 @@ uv run ruff check src tests migrations
 uv run mypy
 uv run pytest tests/unit
 $env:RAGFORGE_TEST_DATABASE_URL = "postgresql+psycopg://ragforge:ragforge_dev@localhost:5432/ragforge"
+$env:RAGFORGE_TEST_MINIO_ENDPOINT = "localhost:9000"
 uv run pytest tests/integration
 ```
 
@@ -50,3 +51,15 @@ binary:
 Use `uv.lock` for reproducible development and CI installations. See
 [docs/architecture.md](docs/architecture.md), [docs/contracts.md](docs/contracts.md),
 and [docs/adrs](docs/adrs) for the M0 design baseline.
+
+## M1 ingestion
+
+After starting PostgreSQL and MinIO and applying `uv run alembic upgrade head`:
+
+```powershell
+uv run ragforge ingest .\README.md
+uv run uvicorn ragforge.api.app:app --host 127.0.0.1 --port 8000
+```
+
+Open `http://127.0.0.1:8000/docs` to upload documents and inspect their versions.
+See [docs/ingestion.md](docs/ingestion.md) for identity, retry, deletion, and test behavior.

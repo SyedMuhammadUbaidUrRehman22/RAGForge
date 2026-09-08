@@ -50,6 +50,7 @@ class DocumentVersion(Contract):
     content_sha256: str = Field(pattern=r"^[0-9a-f]{64}$")
     storage_uri: str
     mime_type: str
+    size_bytes: int | None = Field(default=None, ge=0)
     created_at: datetime
 
 
