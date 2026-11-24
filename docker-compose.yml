@@ -16,7 +16,12 @@ services:
       retries: 10
 
   minio:
-    image: minio/minio:latest
+    # minio/minio no longer exists on Docker Hub. This Chainguard build of MinIO
+    # (RELEASE.2026-11-23T00-10-37Z) is pinned by digest; update it deliberately.
+    # Run as root like the former image: its volumes are root-owned, and as the default
+    # uid 65532 this image cannot write them ("unable to rename ... file access denied").
+    image: cgr.dev/chainguard/minio@sha256:f2e56aceb4d38ad9b05c901270946e2353b19f86ba4396f25cf75b15b455b38c
+    user: "0:0"
     command: server /data --console-address ":9001"
     environment:
       MINIO_ROOT_USER: ${MINIO_ROOT_USER:-ragforge}
@@ -27,7 +32,15 @@ services:
     volumes:
       - minio_data:/data
     healthcheck:
-      test: ["CMD", "curl", "-f", "http://localhost:9000/minio/health/live"]
+      # The image has bash but no curl or wget.
+      test:
+        - CMD
+        - bash
+        - -c
+        - >-
+          exec 3<>/dev/tcp/127.0.0.1/9000 &&
+          printf 'GET /minio/health/live HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n' >&3 &&
+          read -r status <&3 && [[ $$status == *" 200 "* ]]
       interval: 5s
       timeout: 5s
       retries: 10

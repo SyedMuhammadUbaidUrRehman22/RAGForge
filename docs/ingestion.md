@@ -12,6 +12,11 @@ Use the clean-checkout commands in the README. If the manually created
 container. Apply `uv run alembic upgrade head` to add revision `0002` to that database.
 No container or existing volume needs to be removed.
 
+MinIO runs from a digest-pinned Chainguard build because the `minio/minio` image
+was removed from Docker Hub; see `docker-compose.yml` and the development log.
+Its first `docker compose up` replaces an older MinIO container and reuses the
+existing `minio_data` volume.
+
 ```powershell
 uv run ragforge ingest .\README.md
 uv run ragforge delete <document-uuid>

@@ -135,3 +135,28 @@ Known limitations: parsing runs in-process without sandboxing; single-byte
 encoding detection can be wrong and is flagged; no OCR or statistical language
 detection; normalization is invoked explicitly until M6 orchestration. The
 encrypted PDF fixture uses RC4 so it parses without optional crypto packages.
+
+## 2026-11-24 - CI object-storage image replacement
+
+Remote CI failed at `docker compose up -d --wait minio` from commit `892a7c3` onward:
+`pull access denied for minio/minio, repository does not exist`. The official
+`minio/minio` Docker Hub repository and `quay.io/minio/minio:latest` no longer
+resolve; local runs had worked only from an image cached in September 2025.
+M2's lint, type, and unit steps had passed in CI; integration tests were skipped.
+
+Compose now uses Chainguard's MinIO build (RELEASE.2026-11-23T00-10-37Z) pinned
+by digest, so a removed or changed tag cannot silently alter the environment.
+The image has bash but no curl, so the health check speaks HTTP over
+`/dev/tcp`. It runs as root, like the former image: its default uid 65532
+works on a fresh volume but cannot write volumes the former image created
+(`unable to rename ... file access denied`), so root avoids a manual `chown`.
+
+Verification: all 22 integration tests passed against the new image; the CI
+step itself (`docker compose up -d --wait minio`, fresh volume, isolated
+project) reached healthy in about eight seconds; and a copy of an existing
+development volume opened with its buckets intact and object digests matching.
+Existing local stacks switch images on their next `docker compose up`, reusing
+the same `minio_data` volume.
+
+When testing containers from Git Bash on Windows, set `MSYS_NO_PATHCONV=1`: it
+otherwise rewrites arguments such as `server /data` into Windows paths.
