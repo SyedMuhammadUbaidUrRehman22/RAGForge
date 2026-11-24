@@ -351,16 +351,7 @@ NormalizedDocument
 Define a canonical representation:
 
 ```python
-NormalizedDocument(
-    document_id,
-    version_id,
-    title,
-    text,
-    source,
-    metadata,
-    language,
-    created_at
-)
+NormalizedDocument(document_id, version_id, title, text, source, metadata, language, created_at)
 ```
 
 Every downstream system consumes this canonical representation.
