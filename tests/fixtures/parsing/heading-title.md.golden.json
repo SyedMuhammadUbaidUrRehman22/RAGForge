@@ -1,0 +1,18 @@
+{
+  "language": null,
+  "metadata": {
+    "encoding": "utf-8",
+    "format": "markdown",
+    "title_source": "document"
+  },
+  "parser": "markdown@1",
+  "source_spans": [],
+  "status": "accepted",
+  "text_lines": [
+    "Setext Title",
+    "",
+    "Body text with CRLF."
+  ],
+  "title": "Setext Title",
+  "warnings": []
+}

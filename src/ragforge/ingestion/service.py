@@ -11,15 +11,17 @@ from uuid import UUID, uuid4
 
 import structlog
 from minio import Minio
-from minio.error import S3Error
 from pydantic import BaseModel
 from sqlalchemy import Connection, Engine, create_engine, text
 from structlog.contextvars import bound_contextvars
 
 from ragforge.config import Settings
 from ragforge.domain.contracts import Document, DocumentVersion
+from ragforge.domain.errors import NotFoundError
 from ragforge.domain.identity import document_id, version_id
 from ragforge.observability import record_stage
+from ragforge.storage import runs
+from ragforge.storage.objects import make_client, object_uri, put_immutable
 
 MIME_TYPES = {
     ".md": "text/markdown",
@@ -62,12 +64,7 @@ class IngestionService:
     def from_settings(cls, settings: Settings) -> "IngestionService":
         return cls(
             create_engine(settings.database_url, pool_pre_ping=True),
-            Minio(
-                settings.minio_endpoint,
-                access_key=settings.minio_access_key,
-                secret_key=settings.minio_secret_key.get_secret_value(),
-                secure=settings.minio_secure,
-            ),
+            make_client(settings),
             settings,
         )
 
@@ -92,21 +89,8 @@ class IngestionService:
         started = perf_counter()
         size = 0
         with self.engine.begin() as connection:
-            connection.execute(
-                text(
-                    "INSERT INTO pipeline_runs (run_id, correlation_id, status) "
-                    "VALUES (:run, :correlation, 'running')"
-                ),
-                {"run": run, "correlation": correlation},
-            )
-            connection.execute(
-                text(
-                    "INSERT INTO stage_attempts "
-                    "(attempt_id, run_id, stage, attempt_number, status) "
-                    "VALUES (:attempt, :run, 'ingestion', 1, 'running')"
-                ),
-                {"attempt": attempt, "run": run},
-            )
+            runs.start_run(connection, run, correlation)
+            runs.start_attempt(connection, attempt, run, "ingestion", 1)
         with bound_contextvars(run_id=str(run), correlation_id=str(correlation)):
             try:
                 mime = MIME_TYPES.get(Path(filename).suffix.lower())
@@ -155,7 +139,7 @@ class IngestionService:
                                     "version": version,
                                     "document": document,
                                     "sha": sha,
-                                    "uri": f"s3://{self.settings.bronze_bucket}/{key}",
+                                    "uri": object_uri(self.settings.bronze_bucket, key),
                                     "mime": mime,
                                     "size": size,
                                 },
@@ -167,7 +151,9 @@ class IngestionService:
                             ),
                             {"version": version, "id": document},
                         )
-                        self._finish(connection, run, size, perf_counter() - started, outcome)
+                        self._finish(
+                            connection, run, attempt, size, perf_counter() - started, outcome
+                        )
                 result = IngestionResult(
                     document_id=document,
                     version_id=version,
@@ -180,7 +166,13 @@ class IngestionService:
                 try:
                     with self.engine.begin() as connection:
                         self._finish(
-                            connection, run, size, perf_counter() - started, "failed", error
+                            connection,
+                            run,
+                            attempt,
+                            size,
+                            perf_counter() - started,
+                            "failed",
+                            error,
                         )
                 except Exception:
                     # The durable running row remains visible if the database is unavailable.
@@ -209,57 +201,30 @@ class IngestionService:
         )
 
     def _upload(self, key: str, stream: BinaryIO, size: int, sha: str, mime: str) -> None:
-        bucket = self.settings.bronze_bucket
-        if not self.objects.bucket_exists(bucket):
-            try:
-                self.objects.make_bucket(bucket)
-            except S3Error as error:
-                if error.code != "BucketAlreadyOwnedByYou":
-                    raise
-        try:
-            existing = self.objects.stat_object(bucket, key)
-        except S3Error as error:
-            if error.code != "NoSuchKey":
-                raise
-        else:
-            if existing.size != size or (existing.metadata or {}).get("x-amz-meta-sha256") != sha:
-                raise ValueError("existing Bronze object does not match content fingerprint")
-            return  # Reuse an orphan left by a previous metadata transaction failure.
-        self.objects.put_object(
-            bucket, key, stream, size, content_type=mime, metadata={"sha256": sha}
-        )
+        # A matching orphan from a previous failed metadata transaction is reused.
+        put_immutable(self.objects, self.settings.bronze_bucket, key, stream, size, sha, mime)
 
     @staticmethod
     def _finish(
         connection: Connection,
         run: UUID,
+        attempt: UUID,
         size: int,
         duration: float,
         outcome: str,
         error: Exception | None = None,
     ) -> None:
-        values = {
-            "run": run,
-            "size": size,
-            "duration": duration,
-            "outcome": outcome,
-            "status": "failed" if error else "succeeded",
-            "error_type": type(error).__name__ if error else None,
+        runs.finish_attempt(
+            connection,
+            attempt,
+            outcome=outcome,
+            duration_seconds=duration,
+            byte_count=size,
+            error=error,
             # Do not persist database URLs, credentials, or source bytes in error text.
-            "error_message": "Ingestion failed; inspect service logs." if error else None,
-        }
-        connection.execute(
-            text(
-                "UPDATE stage_attempts SET status=:status, finished_at=now(), byte_count=:size, "
-                "duration_seconds=:duration, outcome=:outcome, error_type=:error_type, "
-                "error_message=:error_message WHERE run_id=:run AND stage='ingestion'"
-            ),
-            values,
+            error_message="Ingestion failed; inspect service logs.",
         )
-        connection.execute(
-            text("UPDATE pipeline_runs SET status=:status, finished_at=now() WHERE run_id=:run"),
-            values,
-        )
+        runs.finish_run(connection, run, "failed" if error else "succeeded")
 
     def get_document(self, document: UUID) -> Document:
         with self.engine.connect() as connection:
@@ -271,7 +236,7 @@ class IngestionService:
                 .first()
             )
         if row is None:
-            raise KeyError(document)
+            raise NotFoundError("Document", document)
         return Document.model_validate(dict(row))
 
     def versions(self, document: UUID) -> list[DocumentVersion]:
@@ -301,7 +266,7 @@ class IngestionService:
                 .first()
             )
             if row is None:
-                raise KeyError(document)
+                raise NotFoundError("Document", document)
             return Document.model_validate(dict(row))
 
     def check_health(self) -> None:

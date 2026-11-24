@@ -1,4 +1,4 @@
-# M0 Data Contracts
+# Data Contracts
 
 The executable version-one contracts live in `ragforge.domain.contracts`.
 
@@ -6,21 +6,37 @@ The executable version-one contracts live in `ragforge.domain.contracts`.
 | --- | --- |
 | `SourceDocument` | Source URI, original artifact reference, MIME type, timestamps, metadata |
 | `Document`, `DocumentVersion` | Stable source identity and immutable content versions |
-| `NormalizedDocument` | Versioned parser output and schema metadata |
+| `NormalizedDocument` | Silver artifact: canonical text, title, language, metadata, warnings, source spans, parser/schema versions, configuration fingerprint |
+| `NormalizationRecord` | Control-plane row for a Silver artifact: producing run, digests, size, storage URI, creation time |
+| `SourceSpan` | A located source region (such as a PDF page) as offsets into normalized text |
 | `Chunk` | Deterministic indexed text with offsets and chunker fingerprint |
 | `EmbeddingRecord` | Model-specific vector state and input fingerprint |
 | `PipelineRun`, `StageAttempt` | Run identity, status, timing, and durable failure details |
-| `QuarantineRecord`, `LineageEdge` | Invalid-record retention and explicit provenance |
+| `QuarantineRecord`, `Violation` | Rejected input with stage, run, fingerprint, reason, and failed rules |
+| `LineageEdge` | Explicit provenance between records |
 | `RetrievalQuery`, `RetrievalHit`, `RetrievalRun` | Stable retrieval request/result lineage |
 | `EvaluationExample` | Versioned relevance expectations |
 
 Identity rules:
 
 ```text
-document_id = UUIDv5(source namespace, source + canonical source URI)
-version_id  = UUIDv5(document_id, lowercase SHA-256)
-chunk_id    = UUIDv5(version_id, chunker fingerprint + chunk index)
+document_id      = UUIDv5(source namespace, source + canonical source URI)
+version_id       = UUIDv5(document_id, lowercase SHA-256)
+fingerprint      = SHA-256(canonical sorted-key JSON of a stage configuration)
+normalization_id = UUIDv5(version_id, "normalization:" + fingerprint)
+quarantine_id    = UUIDv5(version_id, "quarantine:" + stage + ":" + fingerprint)
+chunk_id         = UUIDv5(version_id, chunker fingerprint + chunk index)
+edge_id          = UUIDv5(lineage namespace, parent + child + transformation)
 ```
 
-The initial PostgreSQL migration enforces source identity, content-version,
+PostgreSQL enforces source identity, content-version, normalization
+`(version, fingerprint)`, quarantine `(version, stage, fingerprint)`,
 chunk-configuration, stage-attempt, embedding-input, and lineage uniqueness.
+
+## Version-one changes in M2
+
+`NormalizedDocument` was defined in M0 but unused. M2 adds its identity,
+provenance, digest, warning, and fingerprint fields, and replaces the untyped
+`source_offsets` map with `source_spans`. Creation time moved to
+`NormalizationRecord` so the artifact is deterministic (ADR-009).
+`QuarantineRecord` gains `document_id`, `fingerprint`, and `violations`.

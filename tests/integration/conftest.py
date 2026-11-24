@@ -12,6 +12,7 @@ from sqlalchemy import Engine, create_engine, text
 
 from ragforge.config import Settings
 from ragforge.ingestion.service import IngestionService
+from ragforge.processing.service import NormalizationService
 
 
 @pytest.fixture
@@ -43,7 +44,13 @@ def ingestion(database: Engine) -> Iterator[IngestionService]:
     endpoint = os.getenv("RAGFORGE_TEST_MINIO_ENDPOINT")
     if not endpoint:
         pytest.skip("set RAGFORGE_TEST_MINIO_ENDPOINT to run object-storage integration tests")
-    settings = Settings(minio_endpoint=endpoint, bronze_bucket="test-ingestion-" + uuid4().hex)
+    suffix = uuid4().hex
+    settings = Settings(
+        minio_endpoint=endpoint,
+        bronze_bucket="test-bronze-" + suffix,
+        silver_bucket="test-silver-" + suffix,
+        retry_backoff_seconds=0,
+    )
     client = Minio(
         settings.minio_endpoint,
         access_key=settings.minio_access_key,
@@ -54,7 +61,13 @@ def ingestion(database: Engine) -> Iterator[IngestionService]:
     try:
         yield service
     finally:
-        if client.bucket_exists(settings.bronze_bucket):
-            for item in client.list_objects(settings.bronze_bucket, recursive=True):
-                client.remove_object(settings.bronze_bucket, item.object_name)
-            client.remove_bucket(settings.bronze_bucket)
+        for bucket in (settings.bronze_bucket, settings.silver_bucket):
+            if client.bucket_exists(bucket):
+                for item in client.list_objects(bucket, recursive=True):
+                    client.remove_object(bucket, item.object_name)
+                client.remove_bucket(bucket)
+
+
+@pytest.fixture
+def normalization(ingestion: IngestionService) -> NormalizationService:
+    return NormalizationService(ingestion.engine, ingestion.objects, ingestion.settings)

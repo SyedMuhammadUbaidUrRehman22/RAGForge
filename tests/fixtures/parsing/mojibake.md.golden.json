@@ -1,0 +1,15 @@
+{
+  "parser": "markdown@1",
+  "status": "quarantined",
+  "violations": [
+    {
+      "details": {
+        "count": 60,
+        "max_ratio": 0.01,
+        "ratio": 0.224719
+      },
+      "message": "22.5% of characters are U+FFFD replacement characters",
+      "rule": "replacement_characters"
+    }
+  ]
+}

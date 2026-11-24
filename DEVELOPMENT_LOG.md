@@ -84,3 +84,54 @@ Local verification:
 Remote CI has not been run for these uncommitted M1 changes. The API is local-only;
 crash-abandoned run reconciliation remains M6 work. See `docs/ingestion.md` for
 commands and retry/storage semantics.
+
+## 2026-11-24 - M2 parsing, normalization, and data quality
+
+Implemented versioned `text@1`, `markdown@1`, `html@1`, and `pdf@1` parsers behind
+a registry that selects by MIME type, name, or `name@version`; a canonical
+normalizer (NFC, line endings, invisible and control characters, whitespace,
+titles, BCP 47 language tags, metadata); composable validation rules; durable,
+idempotent quarantine records; deterministic Silver artifacts in a new Silver
+bucket; lineage edges from versions to Silver records; bounded retries of
+transient storage failures with one durable row per attempt; and Bronze digest
+verification before parsing. Added migration `0003`, ADR-009,
+`docs/normalization.md`, `ragforge reprocess` / `ragforge parsers`, and the
+`/documents/{id}/reprocess`, `/normalizations`, `/quarantine`, and `/parsers` APIs.
+
+Decisions:
+
+- The normalization fingerprint covers the schema, normalizer, parser version,
+  and every rule parameter. Library versions are excluded; golden files force a
+  parser version bump when output changes.
+- Silver artifacts contain no timestamps or run IDs, so reprocessing produces
+  byte-identical objects and orphans from failed commits are safely adopted.
+- Normalized text lives only in Silver objects (ADR-001); 0003 replaces the unused
+  0001 `normalized_documents` table, guarded to refuse a non-empty table.
+- charset-normalizer ranked cp1257/cp1250 above cp1252 for French and English
+  Windows-1252 samples, so detection prefers cp1252 when it is a candidate and
+  always records a warning. Front matter is never evaluated as YAML.
+- Shared run/attempt and immutable-object helpers now back both stages. A
+  mismatching existing object now raises `ArtifactIntegrityError` (HTTP 500)
+  instead of `ValueError` (HTTP 422).
+
+Local verification (Windows 11 10.0.26300, Docker Desktop, PostgreSQL 17, MinIO):
+
+```text
+ruff format --check / ruff check   passed
+mypy (strict)                       29 source files passed
+pytest tests/unit                   74 passed (15 golden files: 4 formats, valid and malformed)
+pytest tests/integration            22 passed
+alembic upgrade head                0002 -> 0003 (head); reapplied safely; downgrade tested
+```
+
+Integration tests cover traceability to Bronze, zero-read reruns, parallel
+parser outputs, historical versions, quarantine once per configuration and
+remediation by another parser, transient retry and exhausted retries with
+exponential backoff, tampered Bronze objects, commit failure with Silver orphan
+reuse, concurrent requests, request errors without runs, API, and CLI. The CLI
+and a uvicorn server were also exercised against the development stack.
+
+Known limitations: parsing runs in-process without sandboxing; single-byte
+encoding detection can be wrong and is flagged; no OCR or statistical language
+detection; normalization is invoked explicitly until M6 orchestration. The
+encrypted PDF fixture uses RC4 so it parses without optional crypto packages.

@@ -1,0 +1,20 @@
+{
+  "language": null,
+  "metadata": {
+    "encoding": "cp1252",
+    "format": "text",
+    "title_source": "filename"
+  },
+  "parser": "text@1",
+  "source_spans": [],
+  "status": "accepted",
+  "text_lines": [
+    "Le café de la gare propose un menu déjà célèbre.",
+    "Ça coûte 5 €, c’est « très » abordable.",
+    "Les élèves étudient la façade."
+  ],
+  "title": "legacy-cp1252",
+  "warnings": [
+    "encoding was not declared and is not UTF-8; detected cp1252"
+  ]
+}

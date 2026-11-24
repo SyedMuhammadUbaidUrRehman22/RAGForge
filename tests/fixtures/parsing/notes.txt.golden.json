@@ -1,0 +1,26 @@
+{
+  "language": null,
+  "metadata": {
+    "encoding": "utf-8",
+    "format": "text",
+    "title_source": "filename"
+  },
+  "parser": "text@1",
+  "source_spans": [],
+  "status": "accepted",
+  "text_lines": [
+    "Meeting notes",
+    "",
+    "Attendees: Alice, Bob and Carol",
+    "    - indented item kept",
+    "    Tabbed item",
+    "Café au lait costs €3.",
+    "cooperate and flow",
+    "",
+    "Next page after a form feed."
+  ],
+  "title": "notes",
+  "warnings": [
+    "removed 1 control character"
+  ]
+}

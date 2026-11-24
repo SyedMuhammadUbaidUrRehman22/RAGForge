@@ -1,0 +1,3 @@
+# Parser fixtures are byte-exact inputs (CRLF, BOMs, legacy encodings, control
+# characters). Never let line-ending conversion rewrite them.
+tests/fixtures/** -text

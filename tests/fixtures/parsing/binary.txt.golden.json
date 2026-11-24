@@ -1,0 +1,14 @@
+{
+  "parser": "text@1",
+  "status": "quarantined",
+  "violations": [
+    {
+      "details": {
+        "code": "binary_content",
+        "parser": "text@1"
+      },
+      "message": "content contains NUL bytes",
+      "rule": "parse"
+    }
+  ]
+}

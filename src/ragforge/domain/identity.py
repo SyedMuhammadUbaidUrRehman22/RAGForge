@@ -1,10 +1,21 @@
 """Deterministic identifiers for immutable pipeline records."""
 
+import hashlib
 import re
+from collections.abc import Mapping
+from typing import Any
 from uuid import UUID, uuid5
 
+import orjson
+
 SOURCE_NAMESPACE = UUID("8894ca87-70db-4b93-9a65-c9bc677c23e1")
+LINEAGE_NAMESPACE = UUID("25144e7c-2625-4fc0-a094-278cbf8d05b9")
 SHA256_PATTERN = re.compile(r"^[0-9a-f]{64}$")
+
+
+def _require_sha256(value: str, name: str) -> None:
+    if not SHA256_PATTERN.fullmatch(value):
+        raise ValueError(f"{name} must be 64 lowercase hexadecimal characters")
 
 
 def document_id(source: str, canonical_source_uri: str) -> UUID:
@@ -16,8 +27,7 @@ def document_id(source: str, canonical_source_uri: str) -> UUID:
 def version_id(document: UUID, content_sha256: str) -> UUID:
     """Derive an immutable version ID from a document and content digest."""
 
-    if not SHA256_PATTERN.fullmatch(content_sha256):
-        raise ValueError("content_sha256 must be 64 lowercase hexadecimal characters")
+    _require_sha256(content_sha256, "content_sha256")
     return uuid5(document, content_sha256)
 
 
@@ -27,3 +37,33 @@ def chunk_id(version: UUID, chunker_fingerprint: str, chunk_index: int) -> UUID:
     if chunk_index < 0:
         raise ValueError("chunk_index must be non-negative")
     return uuid5(version, f"{chunker_fingerprint}:{chunk_index}")
+
+
+def configuration_fingerprint(configuration: Mapping[str, Any]) -> str:
+    """SHA-256 of canonical (sorted-key) JSON for a stage configuration."""
+
+    return hashlib.sha256(orjson.dumps(configuration, option=orjson.OPT_SORT_KEYS)).hexdigest()
+
+
+def normalization_id(version: UUID, fingerprint: str) -> UUID:
+    """Identify the Silver output of one version under one configuration."""
+
+    _require_sha256(fingerprint, "fingerprint")
+    return uuid5(version, f"normalization:{fingerprint}")
+
+
+def quarantine_id(version: UUID, stage: str, fingerprint: str) -> UUID:
+    """Identify the rejection of one version by one stage configuration."""
+
+    _require_sha256(fingerprint, "fingerprint")
+    return uuid5(version, f"quarantine:{stage}:{fingerprint}")
+
+
+def lineage_edge_id(
+    parent_type: str, parent_id: str, child_type: str, child_id: str, transformation: str
+) -> UUID:
+    """Identify one provenance edge so that re-recording it is idempotent."""
+
+    return uuid5(
+        LINEAGE_NAMESPACE, f"{parent_type}:{parent_id}>{child_type}:{child_id}@{transformation}"
+    )

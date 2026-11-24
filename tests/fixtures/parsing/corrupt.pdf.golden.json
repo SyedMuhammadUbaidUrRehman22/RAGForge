@@ -1,0 +1,14 @@
+{
+  "parser": "pdf@1",
+  "status": "quarantined",
+  "violations": [
+    {
+      "details": {
+        "code": "malformed_pdf",
+        "parser": "pdf@1"
+      },
+      "message": "content is not a readable PDF (PdfStreamError)",
+      "rule": "parse"
+    }
+  ]
+}

@@ -32,7 +32,7 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
-      - run: uv sync --extra dev --locked
+      - run: uv sync --extra dev --extra documents --locked
       - run: uv run ruff format --check src tests migrations
       - run: uv run ruff check src tests migrations
       - run: uv run mypy

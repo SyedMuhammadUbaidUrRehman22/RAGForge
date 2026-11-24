@@ -1,0 +1,41 @@
+{
+  "language": "en-GB",
+  "metadata": {
+    "author": "Docs Team",
+    "description": "What changed in the latest release.",
+    "encoding": "utf-8",
+    "format": "html",
+    "keywords": [
+      "release",
+      "changelog"
+    ],
+    "language_source": "declared",
+    "title_source": "document"
+  },
+  "parser": "html@1",
+  "source_spans": [],
+  "status": "accepted",
+  "text_lines": [
+    "Release 2.0",
+    "",
+    "This release adds parsers, validation, and quarantine.",
+    "",
+    "- Markdown support",
+    "- HTML support",
+    "  - Boilerplate removal",
+    "",
+    "1. First",
+    "2. Second",
+    "",
+    "Format | Parser",
+    "PDF | pypdf",
+    "",
+    "  indented code",
+    "    keeps indentation",
+    "",
+    "Line one",
+    "Line two with non-breaking spaces"
+  ],
+  "title": "Release Notes & Changes",
+  "warnings": []
+}

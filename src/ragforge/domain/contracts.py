@@ -2,10 +2,12 @@
 
 from datetime import datetime
 from enum import StrEnum
-from typing import Any
+from typing import Annotated, Any
 from uuid import UUID
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, JsonValue
+
+Sha256 = Annotated[str, Field(pattern=r"^[0-9a-f]{64}$")]
 
 
 class Contract(BaseModel):
@@ -54,15 +56,62 @@ class DocumentVersion(Contract):
     created_at: datetime
 
 
+class SourceSpan(Contract):
+    """A located region of the source (for example a PDF page) within normalized text."""
+
+    kind: str
+    label: str
+    start_offset: int = Field(ge=0)
+    end_offset: int = Field(gt=0)
+
+
 class NormalizedDocument(Contract):
+    """Silver artifact: a pure function of the Bronze bytes and the configuration.
+
+    Run-specific values such as creation time live on `NormalizationRecord`, so the
+    serialized artifact is byte-identical whenever the same input is reprocessed.
+    Offsets are Unicode code-point offsets into `text`.
+    """
+
+    normalization_id: UUID
+    document_id: UUID
     version_id: UUID
+    source: str
+    source_uri: str
+    mime_type: str
+    content_sha256: Sha256
+    title: str = Field(min_length=1)
     text: str = Field(min_length=1)
-    title: str | None = None
+    text_sha256: Sha256
     language: str | None = None
-    metadata: dict[str, Any] = Field(default_factory=dict)
+    metadata: dict[str, JsonValue] = Field(default_factory=dict)
+    warnings: list[str] = Field(default_factory=list)
+    source_spans: list[SourceSpan] = Field(default_factory=list)
     parser_version: str
     schema_version: str
-    source_offsets: dict[str, int] | None = None
+    fingerprint: Sha256
+
+
+class NormalizationRecord(Contract):
+    """Control-plane row describing one Silver artifact."""
+
+    normalization_id: UUID
+    document_id: UUID
+    version_id: UUID
+    run_id: UUID
+    parser_version: str
+    schema_version: str
+    fingerprint: Sha256
+    title: str
+    language: str | None = None
+    metadata: dict[str, JsonValue] = Field(default_factory=dict)
+    warnings: list[str] = Field(default_factory=list)
+    char_count: int = Field(gt=0)
+    text_sha256: Sha256
+    storage_uri: str
+    artifact_sha256: Sha256
+    artifact_bytes: int = Field(gt=0)
+    created_at: datetime
 
 
 class Chunk(Contract):
@@ -107,12 +156,23 @@ class StageAttempt(Contract):
     error_message: str | None = None
 
 
+class Violation(Contract):
+    """One failed data-quality rule."""
+
+    rule: str
+    message: str
+    details: dict[str, JsonValue] = Field(default_factory=dict)
+
+
 class QuarantineRecord(Contract):
     quarantine_id: UUID
     run_id: UUID
+    document_id: UUID | None = None
     version_id: UUID | None = None
     stage: str
+    fingerprint: Sha256
     reason: str
+    violations: list[Violation] = Field(default_factory=list)
     created_at: datetime
 
 

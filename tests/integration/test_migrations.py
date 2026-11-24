@@ -3,8 +3,25 @@
 from uuid import uuid4
 
 import pytest
-from sqlalchemy import Engine, text
+from alembic import command
+from alembic.config import Config
+from sqlalchemy import Engine, inspect, text
 from sqlalchemy.exc import IntegrityError
+
+
+@pytest.mark.integration
+def test_normalization_migration_downgrades_and_reapplies(database: Engine) -> None:
+    with database.begin() as connection:
+        config = Config("alembic.ini")
+        config.attributes["connection"] = connection
+        command.downgrade(config, "0002")
+        assert "text" in {
+            c["name"] for c in inspect(connection).get_columns("normalized_documents")
+        }
+        command.upgrade(config, "head")
+        columns = {c["name"] for c in inspect(connection).get_columns("normalized_documents")}
+    assert {"normalization_id", "fingerprint", "artifact_sha256"} <= columns
+    assert "text" not in columns
 
 
 @pytest.mark.integration

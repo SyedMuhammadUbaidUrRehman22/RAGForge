@@ -1,0 +1,18 @@
+{
+  "language": null,
+  "metadata": {
+    "encoding": "cp1252",
+    "format": "html",
+    "title_source": "document"
+  },
+  "parser": "html@1",
+  "source_spans": [],
+  "status": "accepted",
+  "text_lines": [
+    "Café pricing",
+    "",
+    "Espresso costs 2 €."
+  ],
+  "title": "Café pricing",
+  "warnings": []
+}

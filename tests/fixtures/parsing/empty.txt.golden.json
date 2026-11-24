@@ -1,0 +1,14 @@
+{
+  "parser": "text@1",
+  "status": "quarantined",
+  "violations": [
+    {
+      "details": {
+        "alphanumeric": 0,
+        "characters": 0
+      },
+      "message": "document has no extractable text",
+      "rule": "non_empty_text"
+    }
+  ]
+}

@@ -1,0 +1,16 @@
+{
+  "language": null,
+  "metadata": {
+    "encoding": "utf-16-le",
+    "format": "text",
+    "title_source": "filename"
+  },
+  "parser": "text@1",
+  "source_spans": [],
+  "status": "accepted",
+  "text_lines": [
+    "Unicode text in UTF-16: Привет, 世界!"
+  ],
+  "title": "utf16",
+  "warnings": []
+}

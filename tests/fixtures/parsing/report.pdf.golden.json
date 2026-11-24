@@ -1,0 +1,44 @@
+{
+  "language": "en-GB",
+  "metadata": {
+    "author": "RAGForge Fixtures",
+    "created": "2026-09-01T12:00:00+00:00",
+    "description": "Synthetic financial summary",
+    "format": "pdf",
+    "keywords": [
+      "finance",
+      "quarterly"
+    ],
+    "language_source": "declared",
+    "page_count": 3,
+    "title_source": "document"
+  },
+  "parser": "pdf@1",
+  "source_spans": [
+    {
+      "end_offset": 70,
+      "kind": "page",
+      "label": "1",
+      "start_offset": 0
+    },
+    {
+      "end_offset": 107,
+      "kind": "page",
+      "label": "3",
+      "start_offset": 72
+    }
+  ],
+  "status": "accepted",
+  "text_lines": [
+    "Quarterly Report",
+    "Revenue grew by 12 percent.",
+    "Café margins held steady.",
+    "",
+    "Appendix",
+    "Data is reported in euros."
+  ],
+  "title": "Quarterly Report Q3",
+  "warnings": [
+    "1 of 3 pages have no extractable text"
+  ]
+}

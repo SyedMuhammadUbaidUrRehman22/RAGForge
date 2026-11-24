@@ -9,6 +9,12 @@ from structlog.contextvars import bind_contextvars, clear_contextvars, merge_con
 
 STAGE_RUNS = Counter("ragforge_stage_runs_total", "Pipeline stage executions", ("stage", "status"))
 STAGE_DURATION = Histogram("ragforge_stage_duration_seconds", "Pipeline stage duration", ("stage",))
+STAGE_RETRIES = Counter(
+    "ragforge_stage_retries_total", "Transient stage failures that were retried", ("stage",)
+)
+QUARANTINED = Counter(
+    "ragforge_quarantined_total", "New quarantine records by failed rule", ("stage", "rule")
+)
 
 
 def configure_logging(level: str = "INFO") -> None:
@@ -42,6 +48,15 @@ def record_stage(stage: str, status: str, duration_seconds: float) -> None:
 
     STAGE_RUNS.labels(stage=stage, status=status).inc()
     STAGE_DURATION.labels(stage=stage).observe(duration_seconds)
+
+
+def record_retry(stage: str) -> None:
+    STAGE_RETRIES.labels(stage=stage).inc()
+
+
+def record_quarantine(stage: str, rules: list[str]) -> None:
+    for rule in sorted(set(rules)):
+        QUARANTINED.labels(stage=stage, rule=rule).inc()
 
 
 def metrics_response() -> tuple[bytes, str]:
