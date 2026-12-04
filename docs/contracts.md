@@ -9,7 +9,9 @@ The executable version-one contracts live in `ragforge.domain.contracts`.
 | `NormalizedDocument` | Silver artifact: canonical text, title, language, metadata, warnings, source spans, parser/schema versions, configuration fingerprint |
 | `NormalizationRecord` | Control-plane row for a Silver artifact: producing run, digests, size, storage URI, creation time |
 | `SourceSpan` | A located source region (such as a PDF page) as offsets into normalized text |
-| `Chunk` | Deterministic indexed text with offsets and chunker fingerprint |
+| `ChunkingConfiguration` | Registry entry for one chunking configuration: chunker, tokenizer, size, overlap, canonical JSON |
+| `ChunkSetRecord` | All chunks of one Silver artifact under one configuration: counts, digest, producing run |
+| `Chunk` | Gold record: an exact slice of Silver text with offsets, token count, and SHA-256 |
 | `EmbeddingRecord` | Model-specific vector state and input fingerprint |
 | `PipelineRun`, `StageAttempt` | Run identity, status, timing, and durable failure details |
 | `QuarantineRecord`, `Violation` | Rejected input with stage, run, fingerprint, reason, and failed rules |
@@ -24,14 +26,19 @@ document_id      = UUIDv5(source namespace, source + canonical source URI)
 version_id       = UUIDv5(document_id, lowercase SHA-256)
 fingerprint      = SHA-256(canonical sorted-key JSON of a stage configuration)
 normalization_id = UUIDv5(version_id, "normalization:" + fingerprint)
-quarantine_id    = UUIDv5(version_id, "quarantine:" + stage + ":" + fingerprint)
-chunk_id         = UUIDv5(version_id, chunker fingerprint + chunk index)
+quarantine_id    = UUIDv5(stage input, "quarantine:" + stage + ":" + fingerprint)
+chunk_set_id     = UUIDv5(normalization_id, "chunking:" + fingerprint)
+chunk_id         = UUIDv5(chunk_set_id, "chunk:" + chunk index)
 edge_id          = UUIDv5(lineage namespace, parent + child + transformation)
 ```
 
+The stage input is the document version for normalization and the Silver
+artifact (`normalization_id`) for chunking.
+
 PostgreSQL enforces source identity, content-version, normalization
-`(version, fingerprint)`, quarantine `(version, stage, fingerprint)`,
-chunk-configuration, stage-attempt, embedding-input, and lineage uniqueness.
+`(version, fingerprint)`, quarantine `(version, normalization, stage, fingerprint)`,
+chunking-configuration `fingerprint`, chunk-set `(normalization, fingerprint)`,
+chunk `(chunk set, index)`, stage-attempt, embedding-input, and lineage uniqueness.
 
 ## Version-one changes in M2
 
@@ -40,3 +47,13 @@ provenance, digest, warning, and fingerprint fields, and replaces the untyped
 `source_offsets` map with `source_spans`. Creation time moved to
 `NormalizationRecord` so the artifact is deterministic (ADR-009).
 `QuarantineRecord` gains `document_id`, `fingerprint`, and `violations`.
+
+## Version-one changes in M3
+
+`Chunk` was defined in M0 but unused. Its ID now derives from a chunk set, which
+derives from the Silver artifact rather than the version, because one version can
+have several Silver artifacts with different text (ADR-010). `Chunk` gains
+`chunk_set_id`, `normalization_id`, `text_sha256`, and the configuration
+`fingerprint` (replacing `chunker_fingerprint`). `ChunkingConfiguration` and
+`ChunkSetRecord` are new. `QuarantineRecord` gains `normalization_id`, set for
+chunking rejections.

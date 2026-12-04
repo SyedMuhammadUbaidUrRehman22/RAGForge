@@ -5,8 +5,8 @@ from uuid import uuid4
 import pytest
 from alembic import command
 from alembic.config import Config
-from sqlalchemy import Engine, inspect, text
-from sqlalchemy.exc import IntegrityError
+from sqlalchemy import Connection, Engine, inspect, text
+from sqlalchemy.exc import DBAPIError, IntegrityError
 
 
 @pytest.mark.integration
@@ -66,3 +66,136 @@ def test_migrations_apply_twice_and_enforce_version_uniqueness(database: Engine)
                 {"document_id": document},
             )
         engine.dispose()
+
+
+@pytest.mark.integration
+def test_chunking_migration_downgrades_and_reapplies(database: Engine) -> None:
+    with database.begin() as connection:
+        config = Config("alembic.ini")
+        config.attributes["connection"] = connection
+        command.downgrade(config, "0003")
+        assert "chunker_fingerprint" in {
+            c["name"] for c in inspect(connection).get_columns("chunks")
+        }
+        assert not inspect(connection).has_table("chunk_sets")
+        command.upgrade(config, "head")
+        columns = {c["name"] for c in inspect(connection).get_columns("chunks")}
+        assert inspect(connection).has_table("chunking_configurations")
+    assert {"chunk_set_id", "text_sha256", "start_offset"} <= columns
+    assert "chunker_fingerprint" not in columns
+
+
+def _insert(connection: Connection, table: str, **values: object) -> None:
+    names = ", ".join(values)
+    placeholders = ", ".join(f":{name}" for name in values)
+    connection.execute(text(f"INSERT INTO {table} ({names}) VALUES ({placeholders})"), values)
+
+
+@pytest.mark.integration
+def test_chunk_constraints_enforce_ownership_and_exact_slices(database: Engine) -> None:
+    document, version, other_version, normalization, chunk_set, run = (uuid4() for _ in range(6))
+    digest, fingerprint = "a" * 64, "b" * 64
+    with database.begin() as connection:
+        _insert(connection, "documents", document_id=document, source="t", source_uri="t://d")
+        for v, sha in ((version, digest), (other_version, "c" * 64)):
+            _insert(
+                connection,
+                "document_versions",
+                version_id=v,
+                document_id=document,
+                content_sha256=sha,
+                storage_uri="s3://b/k",
+                mime_type="text/plain",
+            )
+        _insert(connection, "pipeline_runs", run_id=run, correlation_id=run, status="succeeded")
+        _insert(
+            connection,
+            "normalized_documents",
+            normalization_id=normalization,
+            document_id=document,
+            version_id=version,
+            run_id=run,
+            parser_version="text@1",
+            schema_version="1",
+            fingerprint=fingerprint,
+            title="t",
+            char_count=10,
+            text_sha256=digest,
+            storage_uri="s3://b/n",
+            artifact_sha256=digest,
+            artifact_bytes=10,
+        )
+        connection.execute(
+            text(
+                "INSERT INTO chunking_configurations (fingerprint, chunker_version, "
+                "tokenizer_version, chunk_size, overlap, configuration) "
+                "VALUES (:f, 'fixed@1', 'words@1', 8, 2, '{}')"
+            ),
+            {"f": fingerprint},
+        )
+    chunk_set_row = {
+        "chunk_set_id": chunk_set,
+        "normalization_id": normalization,
+        "document_id": document,
+        "fingerprint": fingerprint,
+        "run_id": run,
+        "chunk_count": 1,
+        "token_count": 2,
+        "chunks_sha256": digest,
+    }
+    # A chunk set must belong to the version of its normalization.
+    with pytest.raises(IntegrityError), database.begin() as connection:
+        _insert(connection, "chunk_sets", **chunk_set_row, version_id=other_version)
+    with database.begin() as connection:
+        _insert(connection, "chunk_sets", **chunk_set_row, version_id=version)
+
+    chunk_row = {
+        "chunk_set_id": chunk_set,
+        "document_id": document,
+        "chunk_index": 0,
+        "text_sha256": digest,
+        "token_count": 2,
+        "start_offset": 3,
+    }
+    for bad in (
+        {"version_id": other_version, "text": "ab cd", "end_offset": 8},  # wrong owner
+        {"version_id": version, "text": "ab cd", "end_offset": 9},  # not the slice length
+    ):
+        with pytest.raises(IntegrityError), database.begin() as connection:
+            _insert(connection, "chunks", chunk_id=uuid4(), **chunk_row, **bad)
+    with database.begin() as connection:
+        _insert(
+            connection,
+            "chunks",
+            chunk_id=uuid4(),
+            **chunk_row,
+            version_id=version,
+            text="ab cd",
+            end_offset=8,
+        )
+
+    # Chunking quarantine is scoped to its Silver input.
+    quarantine = {
+        "run_id": run,
+        "document_id": document,
+        "version_id": version,
+        "stage": "chunking",
+        "fingerprint": fingerprint,
+        "reason": "r",
+    }
+    with pytest.raises(IntegrityError), database.begin() as connection:
+        _insert(connection, "quarantine_records", quarantine_id=uuid4(), **quarantine)
+    with database.begin() as connection:
+        _insert(
+            connection,
+            "quarantine_records",
+            quarantine_id=uuid4(),
+            **quarantine,
+            normalization_id=normalization,
+        )
+
+    # The older schema cannot hold chunk sets, so the downgrade refuses to discard them.
+    with pytest.raises(DBAPIError, match="refuses to discard"), database.begin() as connection:
+        config = Config("alembic.ini")
+        config.attributes["connection"] = connection
+        command.downgrade(config, "0003")

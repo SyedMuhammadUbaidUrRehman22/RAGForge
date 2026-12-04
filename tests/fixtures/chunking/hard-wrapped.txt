@@ -1,0 +1,10 @@
+Quarterly Infrastructure Report
+Storage growth slowed in the third quarter because duplicate uploads
+are now detected before they reach object storage. The ingestion
+service compares a streaming SHA-256 digest with the latest version
+and skips the upload when they match.
+Parsing failures fell as well. Scanned documents without a text layer
+are quarantined with a clear reason instead of producing empty records
+that would later confuse retrieval evaluation.
+Next quarter the team will measure chunk boundary quality across
+strategies and publish the comparison alongside throughput figures.

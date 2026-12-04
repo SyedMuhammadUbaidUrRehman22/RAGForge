@@ -5,7 +5,7 @@ from contextlib import asynccontextmanager
 from typing import Annotated
 from uuid import UUID
 
-from fastapi import Body, FastAPI, Header, Request, UploadFile
+from fastapi import Body, FastAPI, Header, Query, Request, UploadFile
 from fastapi.responses import JSONResponse, Response
 from minio.error import S3Error
 from pydantic import BaseModel, Field
@@ -14,6 +14,9 @@ from urllib3.exceptions import HTTPError
 
 from ragforge.config import get_settings
 from ragforge.domain.contracts import (
+    Chunk,
+    ChunkingConfiguration,
+    ChunkSetRecord,
     Document,
     DocumentVersion,
     NormalizationRecord,
@@ -23,8 +26,12 @@ from ragforge.domain.contracts import (
 from ragforge.domain.errors import ArtifactIntegrityError, ConflictError, NotFoundError
 from ragforge.ingestion.service import IngestionResult, IngestionService, upload_uri
 from ragforge.observability import configure_logging, metrics_response
+from ragforge.processing.chunking import MAX_CHUNK_SIZE, MIN_CHUNK_SIZE, ChunkerInfo
+from ragforge.processing.chunking.service import MAX_PAGE, ChunkingResult, ChunkingService
 from ragforge.processing.parsers import ParserInfo
 from ragforge.processing.service import NormalizationResult, NormalizationService
+
+VERSION_SELECTOR = r"^[a-z0-9_-]+(@[0-9]+)?$"
 
 
 class ReprocessRequest(BaseModel):
@@ -32,13 +39,33 @@ class ReprocessRequest(BaseModel):
     parser: str | None = Field(
         default=None,
         max_length=64,
-        pattern=r"^[a-z0-9_-]+(@[0-9]+)?$",
+        pattern=VERSION_SELECTOR,
         description="Parser name (latest version) or name@version; defaults by MIME type",
     )
 
 
+class ChunkRequest(BaseModel):
+    chunker: str | None = Field(
+        default=None,
+        max_length=64,
+        pattern=VERSION_SELECTOR,
+        description="Chunker name (latest version) or name@version; defaults to recursive",
+    )
+    chunk_size: int | None = Field(
+        default=None,
+        ge=MIN_CHUNK_SIZE,
+        le=MAX_CHUNK_SIZE,
+        description="Maximum tokens per chunk; defaults to 256",
+    )
+    overlap: int | None = Field(
+        default=None, ge=0, description="Maximum tokens shared with the previous chunk"
+    )
+
+
 def create_app(
-    service: IngestionService | None = None, normalization: NormalizationService | None = None
+    service: IngestionService | None = None,
+    normalization: NormalizationService | None = None,
+    chunking: ChunkingService | None = None,
 ) -> FastAPI:
     @asynccontextmanager
     async def lifespan(app: FastAPI) -> AsyncIterator[None]:
@@ -46,8 +73,11 @@ def create_app(
         configure_logging(settings.log_level)
         ingestion = service or IngestionService.from_settings(settings)
         app.state.ingestion = ingestion
-        # Both stages share one connection pool and object-storage client.
+        # All stages share one connection pool and object-storage client.
         app.state.normalization = normalization or NormalizationService(
+            ingestion.engine, ingestion.objects, ingestion.settings
+        )
+        app.state.chunking = chunking or ChunkingService(
             ingestion.engine, ingestion.objects, ingestion.settings
         )
         try:
@@ -90,6 +120,10 @@ def create_app(
     def normalization_of(request: Request) -> NormalizationService:
         normalizer: NormalizationService = request.app.state.normalization
         return normalizer
+
+    def chunking_of(request: Request) -> ChunkingService:
+        chunker: ChunkingService = request.app.state.chunking
+        return chunker
 
     @app.post("/documents", response_model=IngestionResult)
     def ingest_document(
@@ -141,6 +175,51 @@ def create_app(
     @app.get("/parsers", response_model=list[ParserInfo])
     def parsers(request: Request) -> list[ParserInfo]:
         return normalization_of(request).parsers()
+
+    @app.post("/normalizations/{normalization_id}/chunk", response_model=ChunkingResult)
+    def chunk(
+        request: Request,
+        normalization_id: UUID,
+        body: Annotated[ChunkRequest | None, Body()] = None,
+        x_correlation_id: Annotated[UUID | None, Header()] = None,
+    ) -> ChunkingResult:
+        options = body or ChunkRequest()
+        return chunking_of(request).chunk(
+            normalization_id,
+            options.chunker,
+            options.chunk_size,
+            options.overlap,
+            x_correlation_id,
+        )
+
+    @app.get("/normalizations/{normalization_id}/chunk-sets", response_model=list[ChunkSetRecord])
+    def chunk_sets(request: Request, normalization_id: UUID) -> list[ChunkSetRecord]:
+        return chunking_of(request).chunk_sets(normalization_id)
+
+    @app.get("/chunk-sets/{chunk_set_id}", response_model=ChunkSetRecord)
+    def chunk_set(request: Request, chunk_set_id: UUID) -> ChunkSetRecord:
+        return chunking_of(request).chunk_set(chunk_set_id)
+
+    @app.get("/chunk-sets/{chunk_set_id}/chunks", response_model=list[Chunk])
+    def chunks(
+        request: Request,
+        chunk_set_id: UUID,
+        offset: Annotated[int, Query(ge=0)] = 0,
+        limit: Annotated[int, Query(ge=1, le=MAX_PAGE)] = 100,
+    ) -> list[Chunk]:
+        return chunking_of(request).chunks(chunk_set_id, offset, limit)
+
+    @app.get("/chunks/{chunk_id}", response_model=Chunk)
+    def chunk_detail(request: Request, chunk_id: UUID) -> Chunk:
+        return chunking_of(request).get_chunk(chunk_id)
+
+    @app.get("/chunkers", response_model=list[ChunkerInfo])
+    def chunkers(request: Request) -> list[ChunkerInfo]:
+        return chunking_of(request).chunkers()
+
+    @app.get("/chunking/configurations", response_model=list[ChunkingConfiguration])
+    def chunking_configurations(request: Request) -> list[ChunkingConfiguration]:
+        return chunking_of(request).configurations()
 
     @app.get("/health")
     def health(request: Request) -> dict[str, str]:

@@ -31,12 +31,23 @@ def version_id(document: UUID, content_sha256: str) -> UUID:
     return uuid5(document, content_sha256)
 
 
-def chunk_id(version: UUID, chunker_fingerprint: str, chunk_index: int) -> UUID:
-    """Derive a deterministic chunk ID from its input version and configuration."""
+def chunk_set_id(normalization: UUID, fingerprint: str) -> UUID:
+    """Identify the chunks of one Silver artifact under one chunking configuration.
+
+    Chunks derive from the normalization, not the version: one version can have
+    several Silver artifacts (one per parser configuration) with different text.
+    """
+
+    _require_sha256(fingerprint, "fingerprint")
+    return uuid5(normalization, f"chunking:{fingerprint}")
+
+
+def chunk_id(chunk_set: UUID, chunk_index: int) -> UUID:
+    """Derive a deterministic chunk ID from its chunk set and position."""
 
     if chunk_index < 0:
         raise ValueError("chunk_index must be non-negative")
-    return uuid5(version, f"{chunker_fingerprint}:{chunk_index}")
+    return uuid5(chunk_set, f"chunk:{chunk_index}")
 
 
 def configuration_fingerprint(configuration: Mapping[str, Any]) -> str:
@@ -52,11 +63,15 @@ def normalization_id(version: UUID, fingerprint: str) -> UUID:
     return uuid5(version, f"normalization:{fingerprint}")
 
 
-def quarantine_id(version: UUID, stage: str, fingerprint: str) -> UUID:
-    """Identify the rejection of one version by one stage configuration."""
+def quarantine_id(stage_input: UUID, stage: str, fingerprint: str) -> UUID:
+    """Identify the rejection of one stage input by one stage configuration.
+
+    The input is the document version for normalization and the normalization
+    (Silver artifact) for chunking.
+    """
 
     _require_sha256(fingerprint, "fingerprint")
-    return uuid5(version, f"quarantine:{stage}:{fingerprint}")
+    return uuid5(stage_input, f"quarantine:{stage}:{fingerprint}")
 
 
 def lineage_edge_id(

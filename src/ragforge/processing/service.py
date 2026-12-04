@@ -5,26 +5,22 @@ import time
 from collections.abc import Callable
 from dataclasses import dataclass
 from io import BytesIO
-from time import perf_counter
 from typing import Literal
-from uuid import UUID, uuid4
+from uuid import UUID
 
 import orjson
 import structlog
 from minio import Minio
-from minio.error import S3Error
 from pydantic import BaseModel
 from sqlalchemy import Connection, Engine, create_engine, text
-from sqlalchemy.exc import OperationalError
-from structlog.contextvars import bound_contextvars
-from urllib3.exceptions import HTTPError
 
 from ragforge.config import Settings
 from ragforge.domain.contracts import NormalizationRecord, NormalizedDocument, QuarantineRecord
-from ragforge.domain.errors import ArtifactIntegrityError, ConflictError, NotFoundError
+from ragforge.domain.errors import ConflictError, NotFoundError
 from ragforge.domain.identity import lineage_edge_id, normalization_id, quarantine_id
-from ragforge.observability import record_quarantine, record_retry, record_stage
+from ragforge.observability import record_quarantine
 from ragforge.processing.normalization import (
+    Candidate,
     Provenance,
     Rejection,
     normalization_fingerprint,
@@ -32,15 +28,11 @@ from ragforge.processing.normalization import (
     serialize_artifact,
 )
 from ragforge.processing.parsers import Parser, ParserInfo, ParserRegistry, default_registry
+from ragforge.processing.stage import Outcome, run_stage, succeed
 from ragforge.processing.validation import DEFAULT_RULES, RuleSet
-from ragforge.storage import runs
 from ragforge.storage.objects import make_client, object_uri, put_immutable, read_verified
 
 STAGE = "normalization"
-Outcome = Literal["created", "unchanged", "quarantined"]
-PERMANENT_S3_CODES = frozenset(
-    {"NoSuchKey", "NoSuchBucket", "AccessDenied", "InvalidAccessKeyId", "SignatureDoesNotMatch"}
-)
 logger = structlog.get_logger()
 
 
@@ -74,21 +66,6 @@ class _Plan:
     quarantine_id: UUID
 
 
-def is_transient(error: BaseException) -> bool:
-    """Storage and connection failures may succeed on retry; parser output cannot change."""
-
-    if isinstance(error, S3Error):
-        return error.code not in PERMANENT_S3_CODES
-    return isinstance(error, HTTPError | OperationalError | ConnectionError | TimeoutError)
-
-
-def _persistable_message(error: BaseException) -> str:
-    # Messages of these domain errors contain only identifiers; others may hold secrets.
-    if isinstance(error, ArtifactIntegrityError | ConflictError):
-        return str(error)
-    return "Normalization failed; inspect service logs."
-
-
 def _json(value: object) -> str:
     return orjson.dumps(value).decode()
 
@@ -100,7 +77,7 @@ class NormalizationService:
         objects: Minio,
         settings: Settings,
         registry: ParserRegistry | None = None,
-        rules: RuleSet = DEFAULT_RULES,
+        rules: RuleSet[Candidate] = DEFAULT_RULES,
         sleep: Callable[[float], None] = time.sleep,
     ) -> None:
         self.engine = engine
@@ -136,61 +113,32 @@ class NormalizationService:
 
         plan = self._plan(document, version, parser)
         p = plan.target.provenance
-        run, correlation = uuid4(), correlation_id or uuid4()
-        started = perf_counter()
-        with self.engine.begin() as connection:
-            runs.start_run(connection, run, correlation)
-        context = {
-            "run_id": str(run),
-            "correlation_id": str(correlation),
-            "document_id": str(p.document_id),
-            "version_id": str(p.version_id),
-            "parser": plan.parser.parser_version,
-        }
-        with bound_contextvars(**context):
-            number = 0
-            while True:
-                number += 1
-                attempt = uuid4()
-                attempt_started = perf_counter()
-                try:
-                    with self.engine.begin() as connection:
-                        runs.start_attempt(connection, attempt, run, STAGE, number)
-                    outcome = self._attempt(plan, run, attempt, attempt_started)
-                    break
-                except Exception as error:
-                    retry = (
-                        is_transient(error) and number < self.settings.normalization_max_attempts
-                    )
-                    self._record_failure(run, attempt, attempt_started, error, final=not retry)
-                    if not retry:
-                        record_stage(STAGE, "failed", perf_counter() - started)
-                        logger.error(
-                            "normalization_failed", error_type=type(error).__name__, attempts=number
-                        )
-                        raise
-                    delay = self.settings.retry_backoff_seconds * 2 ** (number - 1)
-                    record_retry(STAGE)
-                    logger.warning(
-                        "normalization_retrying",
-                        error_type=type(error).__name__,
-                        attempt=number,
-                        delay_seconds=delay,
-                    )
-                    self.sleep(delay)
-            record_stage(STAGE, outcome, perf_counter() - started)
-            logger.info("normalization_finished", outcome=outcome, attempts=number)
+        execution = run_stage(
+            self.engine,
+            STAGE,
+            lambda run, attempt, started: self._attempt(plan, run, attempt, started),
+            max_attempts=self.settings.normalization_max_attempts,
+            backoff_seconds=self.settings.retry_backoff_seconds,
+            sleep=self.sleep,
+            correlation_id=correlation_id,
+            context={
+                "document_id": str(p.document_id),
+                "version_id": str(p.version_id),
+                "parser": plan.parser.parser_version,
+            },
+        )
+        outcome = execution.outcome
         return NormalizationResult(
             document_id=p.document_id,
             version_id=p.version_id,
-            run_id=run,
-            correlation_id=correlation,
+            run_id=execution.run_id,
+            correlation_id=execution.correlation_id,
             outcome=outcome,
             parser_version=plan.parser.parser_version,
             fingerprint=plan.fingerprint,
             normalization_id=plan.normalization_id if outcome != "quarantined" else None,
             quarantine_id=plan.quarantine_id if outcome == "quarantined" else None,
-            attempts=number,
+            attempts=execution.attempts,
         )
 
     def _plan(self, document: UUID, version: UUID | None, selector: str | None) -> _Plan:
@@ -246,7 +194,7 @@ class NormalizationService:
     def _attempt(self, plan: _Plan, run: UUID, attempt: UUID, started: float) -> Outcome:
         if prior := self._prior_outcome(plan):
             with self.engine.begin() as connection:
-                self._succeed(connection, run, attempt, started, prior, byte_count=0)
+                succeed(connection, run, attempt, started, prior, byte_count=0)
             return prior
         target = plan.target
         data = read_verified(
@@ -256,7 +204,7 @@ class NormalizationService:
         if isinstance(result, Rejection):
             with self.engine.begin() as connection:
                 inserted = self._quarantine(connection, plan, run, result)
-                self._succeed(connection, run, attempt, started, "quarantined", len(data))
+                succeed(connection, run, attempt, started, "quarantined", len(data))
             if inserted:
                 record_quarantine(STAGE, [violation.rule for violation in result.violations])
             logger.warning(
@@ -273,7 +221,7 @@ class NormalizationService:
             if not self._exists(connection, plan.normalization_id):
                 self._store(connection, plan, run, result, artifact)
                 outcome = "created"
-            self._succeed(connection, run, attempt, started, outcome, len(data))
+            succeed(connection, run, attempt, started, outcome, len(data))
         return outcome
 
     def _prior_outcome(self, plan: _Plan) -> Outcome | None:
@@ -388,46 +336,6 @@ class NormalizationService:
             },
         ).first()
         return row is not None
-
-    @staticmethod
-    def _succeed(
-        connection: Connection,
-        run: UUID,
-        attempt: UUID,
-        started: float,
-        outcome: Outcome,
-        byte_count: int,
-    ) -> None:
-        runs.finish_attempt(
-            connection,
-            attempt,
-            outcome=outcome,
-            duration_seconds=perf_counter() - started,
-            byte_count=byte_count,
-        )
-        runs.finish_run(connection, run, "succeeded")
-
-    def _record_failure(
-        self, run: UUID, attempt: UUID, started: float, error: Exception, *, final: bool
-    ) -> None:
-        try:
-            with self.engine.begin() as connection:
-                runs.finish_attempt(
-                    connection,
-                    attempt,
-                    outcome="failed",
-                    duration_seconds=perf_counter() - started,
-                    byte_count=None,
-                    error=error,
-                    error_message=_persistable_message(error),
-                )
-                if final:
-                    runs.finish_run(connection, run, "failed")
-        except Exception:
-            # The durable running row remains visible if the database is unavailable.
-            logger.error(
-                "normalization_failure_record_unavailable", error_type=type(error).__name__
-            )
 
     def get_normalized(self, normalization: UUID) -> NormalizedDocument:
         record = self._record(normalization)

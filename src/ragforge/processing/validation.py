@@ -1,8 +1,10 @@
-"""Composable data-quality rules for normalized documents.
+"""Composable data-quality rules, and the rules for normalized documents.
 
-Each rule's name and parameters are part of the normalization fingerprint, so
-changing a threshold re-evaluates documents under a new configuration instead of
-silently reinterpreting existing Silver records or quarantine decisions.
+Each rule's name and parameters are part of its stage's fingerprint, so changing
+a threshold re-evaluates inputs under a new configuration instead of silently
+reinterpreting existing records or quarantine decisions. `Rule` and `RuleSet`
+are generic over the candidate a stage validates; chunk rules live in
+`ragforge.processing.chunking.validation`.
 """
 
 import re
@@ -20,18 +22,18 @@ SOURCE_NAME = re.compile(r"[a-z][a-z0-9_-]{0,31}")
 ABSOLUTE_URI = re.compile(r"[a-z][a-z0-9+.-]*://\S+")
 
 
-class Rule(ABC):
+class Rule[CandidateT](ABC):
     name: ClassVar[str]
 
     @abstractmethod
-    def check(self, candidate: Candidate) -> Violation | None: ...
+    def check(self, candidate: CandidateT) -> Violation | None: ...
 
     def configuration(self) -> dict[str, Any]:
         return {"rule": self.name, **vars(self)}
 
 
 @dataclass(frozen=True)
-class IdentityMatches(Rule):
+class IdentityMatches(Rule[Candidate]):
     """The version's IDs are the ones its source URI and content hash derive."""
 
     name = "identity"
@@ -55,7 +57,7 @@ class IdentityMatches(Rule):
 
 
 @dataclass(frozen=True)
-class ValidSource(Rule):
+class ValidSource(Rule[Candidate]):
     name = "valid_source"
 
     def check(self, candidate: Candidate) -> Violation | None:
@@ -66,7 +68,7 @@ class ValidSource(Rule):
 
 
 @dataclass(frozen=True)
-class NonEmptyText(Rule):
+class NonEmptyText(Rule[Candidate]):
     """Normalized text must contain letters or digits, not only whitespace or symbols."""
 
     name = "non_empty_text"
@@ -92,7 +94,7 @@ class NonEmptyText(Rule):
 
 
 @dataclass(frozen=True)
-class ReplacementCharacters(Rule):
+class ReplacementCharacters(Rule[Candidate]):
     """Too many U+FFFD characters indicate a decoding or extraction failure."""
 
     name = "replacement_characters"
@@ -113,7 +115,7 @@ class ReplacementCharacters(Rule):
 
 
 @dataclass(frozen=True)
-class MetadataSchema(Rule):
+class MetadataSchema(Rule[Candidate]):
     """Metadata must be a JSON object with string keys and a bounded size."""
 
     name = "metadata_schema"
@@ -138,24 +140,24 @@ class MetadataSchema(Rule):
 
 
 @dataclass(frozen=True)
-class RuleSet:
-    rules: tuple[Rule, ...]
+class RuleSet[CandidateT]:
+    rules: tuple[Rule[CandidateT], ...]
 
     def __post_init__(self) -> None:
         names = [rule.name for rule in self.rules]
         if len(names) != len(set(names)):
             raise ValueError("rule names in a rule set must be unique")
 
-    def __add__(self, other: "RuleSet") -> "RuleSet":
+    def __add__(self, other: "RuleSet[CandidateT]") -> "RuleSet[CandidateT]":
         return RuleSet(self.rules + other.rules)
 
-    def check(self, candidate: Candidate) -> list[Violation]:
+    def check(self, candidate: CandidateT) -> list[Violation]:
         return [v for rule in self.rules if (v := rule.check(candidate)) is not None]
 
     def configuration(self) -> list[dict[str, Any]]:
         return [rule.configuration() for rule in self.rules]
 
 
-DEFAULT_RULES = RuleSet(
+DEFAULT_RULES: RuleSet[Candidate] = RuleSet(
     (IdentityMatches(), ValidSource(), NonEmptyText(), ReplacementCharacters(), MetadataSchema())
 )

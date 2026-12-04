@@ -12,6 +12,7 @@ from sqlalchemy import Engine, create_engine, text
 
 from ragforge.config import Settings
 from ragforge.ingestion.service import IngestionService
+from ragforge.processing.chunking.service import ChunkingService
 from ragforge.processing.service import NormalizationService
 
 
@@ -71,3 +72,8 @@ def ingestion(database: Engine) -> Iterator[IngestionService]:
 @pytest.fixture
 def normalization(ingestion: IngestionService) -> NormalizationService:
     return NormalizationService(ingestion.engine, ingestion.objects, ingestion.settings)
+
+
+@pytest.fixture
+def chunking(ingestion: IngestionService) -> ChunkingService:
+    return ChunkingService(ingestion.engine, ingestion.objects, ingestion.settings)

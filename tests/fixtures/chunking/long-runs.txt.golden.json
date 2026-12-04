@@ -1,0 +1,108 @@
+{
+  "chunk_size": 24,
+  "fixed@1": [
+    {
+      "offsets": [
+        0,
+        194
+      ],
+      "text": "Attachment digest follows.\n\nQmFzZTY0IGVuY29kZWQgcGF5bG9hZHMgYXJlIG9uZSB3b3JkIHRvIGEgc2ltcGxlIHRva2VuaXplciBidXQgbWFueSB0b2tlbnMgdG8gYW4gZW1iZWRkaW5nIG1vZGVs\n\nsee https://example.com/archive/2026",
+      "tokens": 24
+    },
+    {
+      "offsets": [
+        177,
+        247
+      ],
+      "text": ".com/archive/2026/11/pipeline-runs?status=failed&stage=chunking&page=2",
+      "tokens": 24
+    },
+    {
+      "offsets": [
+        231,
+        344
+      ],
+      "text": "=chunking&page=2 for the full list of runs that failed during the migration window and were later replayed by the",
+      "tokens": 24
+    },
+    {
+      "offsets": [
+        314,
+        423
+      ],
+      "text": "and were later replayed by the operator without any manual edits to the metadata database or the object store",
+      "tokens": 19
+    }
+  ],
+  "overlap": 6,
+  "recursive@1": [
+    {
+      "offsets": [
+        0,
+        194
+      ],
+      "text": "Attachment digest follows.\n\nQmFzZTY0IGVuY29kZWQgcGF5bG9hZHMgYXJlIG9uZSB3b3JkIHRvIGEgc2ltcGxlIHRva2VuaXplciBidXQgbWFueSB0b2tlbnMgdG8gYW4gZW1iZWRkaW5nIG1vZGVs\n\nsee https://example.com/archive/2026",
+      "tokens": 24
+    },
+    {
+      "offsets": [
+        194,
+        273
+      ],
+      "text": "/11/pipeline-runs?status=failed&stage=chunking&page=2 for the full list of runs",
+      "tokens": 24
+    },
+    {
+      "offsets": [
+        248,
+        381
+      ],
+      "text": "for the full list of runs that failed during the migration window and were later replayed by the operator without any manual edits to",
+      "tokens": 24
+    },
+    {
+      "offsets": [
+        345,
+        423
+      ],
+      "text": "operator without any manual edits to the metadata database or the object store",
+      "tokens": 13
+    }
+  ],
+  "sentence@1": [
+    {
+      "offsets": [
+        0,
+        194
+      ],
+      "text": "Attachment digest follows.\n\nQmFzZTY0IGVuY29kZWQgcGF5bG9hZHMgYXJlIG9uZSB3b3JkIHRvIGEgc2ltcGxlIHRva2VuaXplciBidXQgbWFueSB0b2tlbnMgdG8gYW4gZW1iZWRkaW5nIG1vZGVs\n\nsee https://example.com/archive/2026",
+      "tokens": 24
+    },
+    {
+      "offsets": [
+        194,
+        273
+      ],
+      "text": "/11/pipeline-runs?status=failed&stage=chunking&page=2 for the full list of runs",
+      "tokens": 24
+    },
+    {
+      "offsets": [
+        248,
+        381
+      ],
+      "text": "for the full list of runs that failed during the migration window and were later replayed by the operator without any manual edits to",
+      "tokens": 24
+    },
+    {
+      "offsets": [
+        345,
+        423
+      ],
+      "text": "operator without any manual edits to the metadata database or the object store",
+      "tokens": 13
+    }
+  ],
+  "tokenizer": "words@1",
+  "tokens": 73
+}

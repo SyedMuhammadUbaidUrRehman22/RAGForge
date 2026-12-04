@@ -15,6 +15,9 @@ STAGE_RETRIES = Counter(
 QUARANTINED = Counter(
     "ragforge_quarantined_total", "New quarantine records by failed rule", ("stage", "rule")
 )
+CHUNKS_CREATED = Counter(
+    "ragforge_chunks_created_total", "Chunks persisted in new chunk sets", ("chunker",)
+)
 
 
 def configure_logging(level: str = "INFO") -> None:
@@ -57,6 +60,10 @@ def record_retry(stage: str) -> None:
 def record_quarantine(stage: str, rules: list[str]) -> None:
     for rule in sorted(set(rules)):
         QUARANTINED.labels(stage=stage, rule=rule).inc()
+
+
+def record_chunks(chunker: str, count: int) -> None:
+    CHUNKS_CREATED.labels(chunker=chunker).inc(count)
 
 
 def metrics_response() -> tuple[bytes, str]:

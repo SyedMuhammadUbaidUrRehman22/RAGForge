@@ -1,0 +1,156 @@
+{
+  "chunk_size": 24,
+  "fixed@1": [
+    {
+      "offsets": [
+        0,
+        26
+      ],
+      "text": "数据平台概述\n\n数据平台负责接收、规范化和切分文档。",
+      "tokens": 24
+    },
+    {
+      "offsets": [
+        20,
+        44
+      ],
+      "text": "和切分文档。每个版本都有唯一的标识符！切分结果可",
+      "tokens": 24
+    },
+    {
+      "offsets": [
+        38,
+        64
+      ],
+      "text": "！切分结果可以追溯到原始文件吗？可以。\n\n日本語の文",
+      "tokens": 24
+    },
+    {
+      "offsets": [
+        56,
+        82
+      ],
+      "text": "。\n\n日本語の文書も同じ規則で処理されます。「句点」",
+      "tokens": 24
+    },
+    {
+      "offsets": [
+        76,
+        133
+      ],
+      "text": "す。「句点」の後で文が終わります。RAGForge は English terms like chunk_id を",
+      "tokens": 24
+    },
+    {
+      "offsets": [
+        102,
+        143
+      ],
+      "text": "は English terms like chunk_id を含む文書も扱います。",
+      "tokens": 16
+    }
+  ],
+  "overlap": 6,
+  "recursive@1": [
+    {
+      "offsets": [
+        0,
+        26
+      ],
+      "text": "数据平台概述\n\n数据平台负责接收、规范化和切分文档。",
+      "tokens": 24
+    },
+    {
+      "offsets": [
+        26,
+        39
+      ],
+      "text": "每个版本都有唯一的标识符！",
+      "tokens": 13
+    },
+    {
+      "offsets": [
+        39,
+        57
+      ],
+      "text": "切分结果可以追溯到原始文件吗？可以。",
+      "tokens": 18
+    },
+    {
+      "offsets": [
+        54,
+        78
+      ],
+      "text": "可以。\n\n日本語の文書も同じ規則で処理されます。",
+      "tokens": 22
+    },
+    {
+      "offsets": [
+        78,
+        93
+      ],
+      "text": "「句点」の後で文が終わります。",
+      "tokens": 15
+    },
+    {
+      "offsets": [
+        93,
+        143
+      ],
+      "text": "RAGForge は English terms like chunk_id を含む文書も扱います。",
+      "tokens": 17
+    }
+  ],
+  "sentence@1": [
+    {
+      "offsets": [
+        0,
+        26
+      ],
+      "text": "数据平台概述\n\n数据平台负责接收、规范化和切分文档。",
+      "tokens": 24
+    },
+    {
+      "offsets": [
+        26,
+        39
+      ],
+      "text": "每个版本都有唯一的标识符！",
+      "tokens": 13
+    },
+    {
+      "offsets": [
+        39,
+        57
+      ],
+      "text": "切分结果可以追溯到原始文件吗？可以。",
+      "tokens": 18
+    },
+    {
+      "offsets": [
+        54,
+        78
+      ],
+      "text": "可以。\n\n日本語の文書も同じ規則で処理されます。",
+      "tokens": 22
+    },
+    {
+      "offsets": [
+        78,
+        93
+      ],
+      "text": "「句点」の後で文が終わります。",
+      "tokens": 15
+    },
+    {
+      "offsets": [
+        93,
+        143
+      ],
+      "text": "RAGForge は English terms like chunk_id を含む文書も扱います。",
+      "tokens": 17
+    }
+  ],
+  "tokenizer": "words@1",
+  "tokens": 106
+}

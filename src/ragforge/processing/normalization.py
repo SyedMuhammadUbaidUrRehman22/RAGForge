@@ -230,7 +230,7 @@ def build_candidate(parsed: ParsedDocument, provenance: Provenance) -> Candidate
     )
 
 
-def normalization_configuration(parser: Parser, rules: RuleSet) -> dict[str, Any]:
+def normalization_configuration(parser: Parser, rules: RuleSet[Candidate]) -> dict[str, Any]:
     return {
         "schema_version": SCHEMA_VERSION,
         "normalizer_version": NORMALIZER_VERSION,
@@ -239,12 +239,12 @@ def normalization_configuration(parser: Parser, rules: RuleSet) -> dict[str, Any
     }
 
 
-def normalization_fingerprint(parser: Parser, rules: RuleSet) -> str:
+def normalization_fingerprint(parser: Parser, rules: RuleSet[Candidate]) -> str:
     return configuration_fingerprint(normalization_configuration(parser, rules))
 
 
 def normalize_document(
-    data: bytes, provenance: Provenance, parser: Parser, rules: RuleSet
+    data: bytes, provenance: Provenance, parser: Parser, rules: RuleSet[Candidate]
 ) -> NormalizedDocument | Rejection:
     fingerprint = normalization_fingerprint(parser, rules)
     try:

@@ -1,0 +1,7 @@
+Field Notes on Reliable Pipelines
+
+Dr. Okafor opened the review at 9 a.m. with a simple question: why did the nightly job run twice? Nobody answered at first. The logs showed two runs, e.g. one at 02:00 and another at 02:07, both marked "succeeded." That was the problem.
+
+The second run had re-read every document... and rewritten every index entry. Mr. Ito pointed out that the content hashes had not changed! Was the scheduler retrying a run it believed had failed? It was. The fix took three lines; the postmortem took three pages.
+
+Version 2.1 of the runbook now says: "Check the attempt table before retrying." It also lists the owners (J. R. Alvarez and the platform team) and the escalation path vs. the old pager rotation.

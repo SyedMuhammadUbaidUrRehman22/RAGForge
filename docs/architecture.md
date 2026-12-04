@@ -35,10 +35,16 @@ flowchart LR
     Bronze -->|verify SHA-256, parse, normalize, validate| Decision{valid?}
     Decision -->|yes| Silver[(Silver: deterministic JSON artifact)]
     Decision -->|no| Quarantine[(quarantine_records)]
+    Silver -->|verify SHA-256, tokenize, chunk, validate| ChunkDecision{valid?}
+    ChunkDecision -->|yes| Gold[(Gold: chunk set and chunks in PostgreSQL)]
+    ChunkDecision -->|no| Quarantine
 ```
 
 Each stage records a pipeline run and one row per attempt. Bronze objects are
 keyed by content hash; Silver objects by `normalization_id`, which derives from
-the version and configuration fingerprint (ADR-009). Lineage edges connect each
-document version to its Silver records. See [ingestion.md](ingestion.md) and
-[normalization.md](normalization.md).
+the version and configuration fingerprint (ADR-009). A chunk set derives from a
+Silver artifact and its chunking configuration fingerprint, and its chunks are
+exact slices of the Silver text (ADR-010). Lineage edges connect each document
+version to its Silver records and each Silver record to its chunk sets. See
+[ingestion.md](ingestion.md), [normalization.md](normalization.md), and
+[chunking.md](chunking.md).

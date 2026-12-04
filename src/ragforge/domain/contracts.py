@@ -115,15 +115,59 @@ class NormalizationRecord(Contract):
 
 
 class Chunk(Contract):
+    """Gold record: an exact slice of one Silver artifact's normalized text.
+
+    `text == normalized.text[start_offset:end_offset]` (Unicode code points), and the
+    slice never begins or ends with whitespace. `token_count` is measured by the
+    tokenizer named in the chunk set's configuration.
+    """
+
     chunk_id: UUID
+    chunk_set_id: UUID
+    normalization_id: UUID
     document_id: UUID
     version_id: UUID
     chunk_index: int = Field(ge=0)
     text: str = Field(min_length=1)
+    text_sha256: Sha256
     token_count: int = Field(gt=0)
     start_offset: int = Field(ge=0)
     end_offset: int = Field(gt=0)
-    chunker_fingerprint: str
+    fingerprint: Sha256
+
+
+class ChunkingConfiguration(Contract):
+    """Registry entry for one immutable chunking configuration.
+
+    `fingerprint` is the SHA-256 of `configuration` as canonical sorted-key JSON.
+    """
+
+    fingerprint: Sha256
+    chunker_version: str
+    tokenizer_version: str
+    chunk_size: int = Field(gt=0)
+    overlap: int = Field(ge=0)
+    configuration: dict[str, JsonValue]
+    created_at: datetime
+
+
+class ChunkSetRecord(Contract):
+    """Control-plane row for all chunks of one Silver artifact under one configuration."""
+
+    chunk_set_id: UUID
+    normalization_id: UUID
+    document_id: UUID
+    version_id: UUID
+    run_id: UUID
+    fingerprint: Sha256
+    chunker_version: str
+    tokenizer_version: str
+    chunk_size: int = Field(gt=0)
+    overlap: int = Field(ge=0)
+    chunk_count: int = Field(gt=0)
+    token_count: int = Field(gt=0)
+    chunks_sha256: Sha256
+    created_at: datetime
 
 
 class EmbeddingRecord(Contract):
@@ -169,6 +213,7 @@ class QuarantineRecord(Contract):
     run_id: UUID
     document_id: UUID | None = None
     version_id: UUID | None = None
+    normalization_id: UUID | None = None  # the rejected input of the chunking stage
     stage: str
     fingerprint: Sha256
     reason: str

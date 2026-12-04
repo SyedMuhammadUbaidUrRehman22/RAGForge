@@ -160,3 +160,107 @@ the same `minio_data` volume.
 
 When testing containers from Git Bash on Windows, set `MSYS_NO_PATHCONV=1`: it
 otherwise rewrites arguments such as `server /data` into Windows paths.
+
+## 2026-12-04 - M3 versioned chunking
+
+Implemented a dependency-free `words@1` tokenizer and three chunkers, `fixed@1`,
+`sentence@1`, and `recursive@1` (the default). All three share one packing algorithm
+and sit behind a versioned registry. Also added:
+
+- a chunking configuration registry (`chunking_configurations`) and
+  deterministic chunk set and chunk IDs derived from the Silver artifact
+- seven composable chunk validation rules, plus a `chunk` rejection for chunker
+  failures, with chunking-stage quarantine
+- Gold chunk sets and chunks in PostgreSQL, with lineage edges from Silver
+- a stage runner (`ragforge.processing.stage`) shared by normalization and chunking
+- migration `0004`, ADR-010, and `docs/chunking.md`
+- the `ragforge chunk`, `ragforge chunkers`, and `ragforge benchmark-chunking` commands
+- the `/normalizations/{id}/chunk`, `/chunk-sets`, `/chunks`, `/chunkers`, and
+  `/chunking/configurations` APIs, and the `ragforge_chunks_created_total` metric
+
+Decisions:
+
+- Chunks derive from `normalization_id`, not `version_id` as the M0 rule had it.
+  One version can have several Silver artifacts with different text (ADR-010).
+- Chunk text is stored in PostgreSQL next to its offsets, token count, and SHA-256.
+  Embedding and lexical retrieval read chunks one at a time. The Silver artifact
+  remains the authoritative full text.
+- Each chunk is an exact slice of the Silver text with no surrounding whitespace.
+  The database enforces `length(text) = end_offset - start_offset`.
+- For `sentence@1` and `recursive@1`, overlap is a maximum made of whole sentences
+  (or weaker units only when the previous chunk ended at one). Chunk starts and
+  ends strictly increase.
+- The default of 256 tokens with an overlap of 32 leaves headroom below 512-token
+  embedding models, because `words@1` only approximates subword counts.
+- `0004` replaces the unused `0001` `chunks` table and refuses a non-empty table.
+  Quarantine uniqueness now includes `normalization_id` (`NULLS NOT DISTINCT`).
+- `Rule` and `RuleSet` are now generic over the validated candidate. The
+  normalization configuration, and therefore its fingerprints, is unchanged.
+- Hypothesis (6.170.17) was added to the `dev` group for property tests.
+
+Local verification (Windows 11 10.0.26300, Python 3.12.14, Docker Engine 29.7.2,
+PostgreSQL 17.11, MinIO):
+
+```text
+ruff format --check / ruff check   passed (59 files)
+mypy (strict)                       38 source files passed
+pytest tests/unit                   114 passed (40 chunking: 31 unit, 6 golden, 3 property)
+pytest tests/integration            34 passed (10 chunking, 4 migration)
+alembic upgrade head                0003 -> 0004 (head) on the development database; reapplied safely
+```
+
+The property tests generate up to 800 random cases checking that chunks reconstruct
+from offsets, cover all non-whitespace text, respect size and overlap bounds,
+pass validation, and are reproducible. They also check that `fixed@1` windows are
+exact. The golden files pin the chunks of 5 fixtures (prose, hard-wrapped text,
+structured text, CJK, and long runs) for every chunker.
+
+The integration tests cover:
+
+- traceability to Silver, and reruns that do no reads or writes
+- parallel chunk sets for configuration changes
+- quarantine once per configuration, and remediation with another configuration
+- transient retry, and exhausted retries
+- a corrupted Silver artifact failing without a retry
+- a failed commit leaving no chunks, with a retry that succeeds
+- concurrent requests creating one chunk set
+- request errors recording no runs
+- the API and the CLI
+- `0004` downgrade and reapply, and the database constraints on chunk ownership
+  and exact slices
+
+A manual run used the development stack. `ragforge ingest` and `reprocess` were
+run on `IMPLEMENTATION_PLAN.md`. Then `ragforge chunk` produced 15 chunks
+(`created`). The same command returned `unchanged` with the same `chunk_set_id`.
+`--chunker sentence --chunk-size 512` created a parallel 7-chunk set. On a uvicorn
+server, `POST /normalizations/{id}/chunk` with `fixed`, size 128 created a third set
+of 26 chunks. `GET /normalizations/{id}/chunk-sets` listed all three sets,
+`GET /chunk-sets/{id}/chunks` returned chunks in order, and an unknown chunk set
+returned 404.
+
+Benchmark (`RAGForge_Blueprint.md`, `IMPLEMENTATION_PLAN.md`, `tests/fixtures`:
+15 documents, 6,627 tokens, defaults 256/32):
+
+```text
+chunker      chunks   mean  fill   dup end:para end:sent end:mid start:sent
+fixed@1          40  185.7  0.73  0.12     0.0%     0.0%   56.0%       8.0%
+recursive@1      43  169.7  0.66  0.10    92.9%    92.9%    0.0%      96.4%
+sentence@1       41  175.7  0.69  0.09    65.4%    92.3%    0.0%      96.2%
+```
+
+All columns except throughput were identical across three invocations.
+Throughput ranged from about 0.37 to 1.17 million tokens per second with no
+consistent ordering between chunkers. Results at size 128 are in
+`docs/chunking.md`.
+
+Remote CI has not yet run these changes. The TestClient/httpx and AnyIO
+deprecation warnings from M1 remain.
+
+Known limitations:
+
+- `words@1` token counts must be checked against the embedding model's
+  tokenizer in M4.
+- Sentence detection is rule-based and English-centric beyond CJK full stops.
+- Chunk sets are built in memory.
+- Semantic chunking is deferred until embeddings exist.
+- Chunking is invoked explicitly until M6 orchestration.

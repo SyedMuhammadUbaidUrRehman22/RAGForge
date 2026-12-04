@@ -1,0 +1,132 @@
+{
+  "chunk_size": 24,
+  "fixed@1": [
+    {
+      "offsets": [
+        0,
+        159
+      ],
+      "text": "Operator Checklist\n\nBefore a backfill\n\n- Confirm the target partitions\n- Pause the hourly schedule\n  - including the reconciliation sensor\n- Record the current",
+      "tokens": 24
+    },
+    {
+      "offsets": [
+        117,
+        244
+      ],
+      "text": "reconciliation sensor\n- Record the current index size\n\n1. Snapshot the metadata database\n2. Start the backfill with a dry run\n3",
+      "tokens": 24
+    },
+    {
+      "offsets": [
+        219,
+        330
+      ],
+      "text": "backfill with a dry run\n3. Compare chunk counts against the previous run\n10. Resume schedules\n\ndef verify(run):",
+      "tokens": 24
+    },
+    {
+      "offsets": [
+        314,
+        410
+      ],
+      "text": "def verify(run):\n    assert run.status == \"succeeded\"\n    return run.attempts\n\n| stage | owner |",
+      "tokens": 24
+    },
+    {
+      "offsets": [
+        383,
+        491
+      ],
+      "text": "attempts\n\n| stage | owner | retries |\n| normalization | data platform | 3 |\n| chunking | data platform | 3 |",
+      "tokens": 24
+    }
+  ],
+  "overlap": 6,
+  "recursive@1": [
+    {
+      "offsets": [
+        0,
+        37
+      ],
+      "text": "Operator Checklist\n\nBefore a backfill",
+      "tokens": 5
+    },
+    {
+      "offsets": [
+        20,
+        170
+      ],
+      "text": "Before a backfill\n\n- Confirm the target partitions\n- Pause the hourly schedule\n  - including the reconciliation sensor\n- Record the current index size",
+      "tokens": 24
+    },
+    {
+      "offsets": [
+        172,
+        291
+      ],
+      "text": "1. Snapshot the metadata database\n2. Start the backfill with a dry run\n3. Compare chunk counts against the previous run",
+      "tokens": 24
+    },
+    {
+      "offsets": [
+        292,
+        391
+      ],
+      "text": "10. Resume schedules\n\ndef verify(run):\n    assert run.status == \"succeeded\"\n    return run.attempts",
+      "tokens": 23
+    },
+    {
+      "offsets": [
+        393,
+        491
+      ],
+      "text": "| stage | owner | retries |\n| normalization | data platform | 3 |\n| chunking | data platform | 3 |",
+      "tokens": 23
+    }
+  ],
+  "sentence@1": [
+    {
+      "offsets": [
+        0,
+        37
+      ],
+      "text": "Operator Checklist\n\nBefore a backfill",
+      "tokens": 5
+    },
+    {
+      "offsets": [
+        20,
+        170
+      ],
+      "text": "Before a backfill\n\n- Confirm the target partitions\n- Pause the hourly schedule\n  - including the reconciliation sensor\n- Record the current index size",
+      "tokens": 24
+    },
+    {
+      "offsets": [
+        172,
+        291
+      ],
+      "text": "1. Snapshot the metadata database\n2. Start the backfill with a dry run\n3. Compare chunk counts against the previous run",
+      "tokens": 24
+    },
+    {
+      "offsets": [
+        292,
+        391
+      ],
+      "text": "10. Resume schedules\n\ndef verify(run):\n    assert run.status == \"succeeded\"\n    return run.attempts",
+      "tokens": 23
+    },
+    {
+      "offsets": [
+        393,
+        491
+      ],
+      "text": "| stage | owner | retries |\n| normalization | data platform | 3 |\n| chunking | data platform | 3 |",
+      "tokens": 23
+    }
+  ],
+  "tokenizer": "words@1",
+  "tokens": 96
+}

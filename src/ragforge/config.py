@@ -22,6 +22,7 @@ class Settings(BaseSettings):
     silver_bucket: str = "ragforge-silver"
     max_document_bytes: int = Field(default=100 * 1024 * 1024, gt=0)
     normalization_max_attempts: int = Field(default=3, ge=1, le=10)
+    chunking_max_attempts: int = Field(default=3, ge=1, le=10)
     retry_backoff_seconds: float = Field(default=0.5, ge=0)
     qdrant_url: str = "http://localhost:6333"
     log_level: Literal["DEBUG", "INFO", "WARNING", "ERROR", "CRITICAL"] = "INFO"

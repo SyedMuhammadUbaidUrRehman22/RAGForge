@@ -1,0 +1,21 @@
+Operator Checklist
+
+Before a backfill
+
+- Confirm the target partitions
+- Pause the hourly schedule
+  - including the reconciliation sensor
+- Record the current index size
+
+1. Snapshot the metadata database
+2. Start the backfill with a dry run
+3. Compare chunk counts against the previous run
+10. Resume schedules
+
+def verify(run):
+    assert run.status == "succeeded"
+    return run.attempts
+
+| stage | owner | retries |
+| normalization | data platform | 3 |
+| chunking | data platform | 3 |

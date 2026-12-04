@@ -1,0 +1,5 @@
+Attachment digest follows.
+
+QmFzZTY0IGVuY29kZWQgcGF5bG9hZHMgYXJlIG9uZSB3b3JkIHRvIGEgc2ltcGxlIHRva2VuaXplciBidXQgbWFueSB0b2tlbnMgdG8gYW4gZW1iZWRkaW5nIG1vZGVs
+
+see https://example.com/archive/2026/11/pipeline-runs?status=failed&stage=chunking&page=2 for the full list of runs that failed during the migration window and were later replayed by the operator without any manual edits to the metadata database or the object store

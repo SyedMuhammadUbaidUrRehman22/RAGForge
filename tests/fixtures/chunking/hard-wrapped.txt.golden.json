@@ -1,0 +1,132 @@
+{
+  "chunk_size": 24,
+  "fixed@1": [
+    {
+      "offsets": [
+        0,
+        165
+      ],
+      "text": "Quarterly Infrastructure Report\nStorage growth slowed in the third quarter because duplicate uploads\nare now detected before they reach object storage. The ingestion",
+      "tokens": 24
+    },
+    {
+      "offsets": [
+        130,
+        264
+      ],
+      "text": "reach object storage. The ingestion\nservice compares a streaming SHA-256 digest with the latest version\nand skips the upload when they",
+      "tokens": 24
+    },
+    {
+      "offsets": [
+        234,
+        364
+      ],
+      "text": "and skips the upload when they match.\nParsing failures fell as well. Scanned documents without a text layer\nare quarantined with a",
+      "tokens": 24
+    },
+    {
+      "offsets": [
+        331,
+        481
+      ],
+      "text": "text layer\nare quarantined with a clear reason instead of producing empty records\nthat would later confuse retrieval evaluation.\nNext quarter the team",
+      "tokens": 24
+    },
+    {
+      "offsets": [
+        448,
+        592
+      ],
+      "text": "evaluation.\nNext quarter the team will measure chunk boundary quality across\nstrategies and publish the comparison alongside throughput figures.",
+      "tokens": 21
+    }
+  ],
+  "overlap": 6,
+  "recursive@1": [
+    {
+      "offsets": [
+        0,
+        151
+      ],
+      "text": "Quarterly Infrastructure Report\nStorage growth slowed in the third quarter because duplicate uploads\nare now detected before they reach object storage.",
+      "tokens": 22
+    },
+    {
+      "offsets": [
+        152,
+        271
+      ],
+      "text": "The ingestion\nservice compares a streaming SHA-256 digest with the latest version\nand skips the upload when they match.",
+      "tokens": 22
+    },
+    {
+      "offsets": [
+        272,
+        302
+      ],
+      "text": "Parsing failures fell as well.",
+      "tokens": 6
+    },
+    {
+      "offsets": [
+        303,
+        459
+      ],
+      "text": "Scanned documents without a text layer\nare quarantined with a clear reason instead of producing empty records\nthat would later confuse retrieval evaluation.",
+      "tokens": 24
+    },
+    {
+      "offsets": [
+        460,
+        592
+      ],
+      "text": "Next quarter the team will measure chunk boundary quality across\nstrategies and publish the comparison alongside throughput figures.",
+      "tokens": 19
+    }
+  ],
+  "sentence@1": [
+    {
+      "offsets": [
+        0,
+        151
+      ],
+      "text": "Quarterly Infrastructure Report\nStorage growth slowed in the third quarter because duplicate uploads\nare now detected before they reach object storage.",
+      "tokens": 22
+    },
+    {
+      "offsets": [
+        152,
+        271
+      ],
+      "text": "The ingestion\nservice compares a streaming SHA-256 digest with the latest version\nand skips the upload when they match.",
+      "tokens": 22
+    },
+    {
+      "offsets": [
+        272,
+        302
+      ],
+      "text": "Parsing failures fell as well.",
+      "tokens": 6
+    },
+    {
+      "offsets": [
+        303,
+        459
+      ],
+      "text": "Scanned documents without a text layer\nare quarantined with a clear reason instead of producing empty records\nthat would later confuse retrieval evaluation.",
+      "tokens": 24
+    },
+    {
+      "offsets": [
+        460,
+        592
+      ],
+      "text": "Next quarter the team will measure chunk boundary quality across\nstrategies and publish the comparison alongside throughput figures.",
+      "tokens": 19
+    }
+  ],
+  "tokenizer": "words@1",
+  "tokens": 93
+}

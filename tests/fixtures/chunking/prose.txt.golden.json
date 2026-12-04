@@ -1,0 +1,252 @@
+{
+  "chunk_size": 24,
+  "fixed@1": [
+    {
+      "offsets": [
+        0,
+        105
+      ],
+      "text": "Field Notes on Reliable Pipelines\n\nDr. Okafor opened the review at 9 a.m. with a simple question: why did",
+      "tokens": 24
+    },
+    {
+      "offsets": [
+        79,
+        186
+      ],
+      "text": "a simple question: why did the nightly job run twice? Nobody answered at first. The logs showed two runs, e",
+      "tokens": 24
+    },
+    {
+      "offsets": [
+        163,
+        238
+      ],
+      "text": "logs showed two runs, e.g. one at 02:00 and another at 02:07, both marked \"",
+      "tokens": 24
+    },
+    {
+      "offsets": [
+        220,
+        315
+      ],
+      "text": ":07, both marked \"succeeded.\" That was the problem.\n\nThe second run had re-read every document.",
+      "tokens": 24
+    },
+    {
+      "offsets": [
+        292,
+        398
+      ],
+      "text": "re-read every document... and rewritten every index entry. Mr. Ito pointed out that the content hashes had",
+      "tokens": 24
+    },
+    {
+      "offsets": [
+        367,
+        480
+      ],
+      "text": "out that the content hashes had not changed! Was the scheduler retrying a run it believed had failed? It was. The",
+      "tokens": 24
+    },
+    {
+      "offsets": [
+        461,
+        563
+      ],
+      "text": "failed? It was. The fix took three lines; the postmortem took three pages.\n\nVersion 2.1 of the runbook",
+      "tokens": 24
+    },
+    {
+      "offsets": [
+        545,
+        643
+      ],
+      "text": "2.1 of the runbook now says: \"Check the attempt table before retrying.\" It also lists the owners (",
+      "tokens": 24
+    },
+    {
+      "offsets": [
+        617,
+        715
+      ],
+      "text": "It also lists the owners (J. R. Alvarez and the platform team) and the escalation path vs. the old",
+      "tokens": 24
+    },
+    {
+      "offsets": [
+        688,
+        731
+      ],
+      "text": "escalation path vs. the old pager rotation.",
+      "tokens": 9
+    }
+  ],
+  "overlap": 6,
+  "recursive@1": [
+    {
+      "offsets": [
+        0,
+        105
+      ],
+      "text": "Field Notes on Reliable Pipelines\n\nDr. Okafor opened the review at 9 a.m. with a simple question: why did",
+      "tokens": 24
+    },
+    {
+      "offsets": [
+        79,
+        184
+      ],
+      "text": "a simple question: why did the nightly job run twice? Nobody answered at first. The logs showed two runs,",
+      "tokens": 23
+    },
+    {
+      "offsets": [
+        159,
+        236
+      ],
+      "text": "The logs showed two runs, e.g. one at 02:00 and another at 02:07, both marked",
+      "tokens": 24
+    },
+    {
+      "offsets": [
+        218,
+        271
+      ],
+      "text": "02:07, both marked \"succeeded.\" That was the problem.",
+      "tokens": 15
+    },
+    {
+      "offsets": [
+        250,
+        350
+      ],
+      "text": "That was the problem.\n\nThe second run had re-read every document... and rewritten every index entry.",
+      "tokens": 23
+    },
+    {
+      "offsets": [
+        351,
+        468
+      ],
+      "text": "Mr. Ito pointed out that the content hashes had not changed! Was the scheduler retrying a run it believed had failed?",
+      "tokens": 24
+    },
+    {
+      "offsets": [
+        469,
+        535
+      ],
+      "text": "It was. The fix took three lines; the postmortem took three pages.",
+      "tokens": 15
+    },
+    {
+      "offsets": [
+        537,
+        641
+      ],
+      "text": "Version 2.1 of the runbook now says: \"Check the attempt table before retrying.\" It also lists the owners",
+      "tokens": 24
+    },
+    {
+      "offsets": [
+        617,
+        715
+      ],
+      "text": "It also lists the owners (J. R. Alvarez and the platform team) and the escalation path vs. the old",
+      "tokens": 24
+    },
+    {
+      "offsets": [
+        688,
+        731
+      ],
+      "text": "escalation path vs. the old pager rotation.",
+      "tokens": 9
+    }
+  ],
+  "sentence@1": [
+    {
+      "offsets": [
+        0,
+        105
+      ],
+      "text": "Field Notes on Reliable Pipelines\n\nDr. Okafor opened the review at 9 a.m. with a simple question: why did",
+      "tokens": 24
+    },
+    {
+      "offsets": [
+        79,
+        184
+      ],
+      "text": "a simple question: why did the nightly job run twice? Nobody answered at first. The logs showed two runs,",
+      "tokens": 23
+    },
+    {
+      "offsets": [
+        159,
+        236
+      ],
+      "text": "The logs showed two runs, e.g. one at 02:00 and another at 02:07, both marked",
+      "tokens": 24
+    },
+    {
+      "offsets": [
+        218,
+        271
+      ],
+      "text": "02:07, both marked \"succeeded.\" That was the problem.",
+      "tokens": 15
+    },
+    {
+      "offsets": [
+        250,
+        350
+      ],
+      "text": "That was the problem.\n\nThe second run had re-read every document... and rewritten every index entry.",
+      "tokens": 23
+    },
+    {
+      "offsets": [
+        351,
+        468
+      ],
+      "text": "Mr. Ito pointed out that the content hashes had not changed! Was the scheduler retrying a run it believed had failed?",
+      "tokens": 24
+    },
+    {
+      "offsets": [
+        469,
+        535
+      ],
+      "text": "It was. The fix took three lines; the postmortem took three pages.",
+      "tokens": 15
+    },
+    {
+      "offsets": [
+        537,
+        641
+      ],
+      "text": "Version 2.1 of the runbook now says: \"Check the attempt table before retrying.\" It also lists the owners",
+      "tokens": 24
+    },
+    {
+      "offsets": [
+        617,
+        715
+      ],
+      "text": "It also lists the owners (J. R. Alvarez and the platform team) and the escalation path vs. the old",
+      "tokens": 24
+    },
+    {
+      "offsets": [
+        688,
+        731
+      ],
+      "text": "escalation path vs. the old pager rotation.",
+      "tokens": 9
+    }
+  ],
+  "tokenizer": "words@1",
+  "tokens": 171
+}
