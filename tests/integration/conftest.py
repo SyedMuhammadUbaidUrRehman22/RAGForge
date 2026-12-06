@@ -17,6 +17,8 @@ from ragforge.embeddings.service import EmbeddingService
 from ragforge.ingestion.service import IngestionService
 from ragforge.processing.chunking.service import ChunkingService
 from ragforge.processing.service import NormalizationService
+from ragforge.retrieval.lexical import LexicalIndexService
+from ragforge.retrieval.service import RetrievalService
 
 
 @pytest.fixture
@@ -104,3 +106,13 @@ def indexing(ingestion: IngestionService) -> Iterator[IndexingService]:
             if collection.name.startswith(settings.qdrant_collection_prefix + "_"):
                 client.delete_collection(collection.name)
         client.close()
+
+
+@pytest.fixture
+def lexical(ingestion: IngestionService) -> LexicalIndexService:
+    return LexicalIndexService(ingestion.engine, ingestion.settings)
+
+
+@pytest.fixture
+def retrieval(indexing: IndexingService) -> RetrievalService:
+    return RetrievalService(indexing.engine, indexing.client, indexing.settings)

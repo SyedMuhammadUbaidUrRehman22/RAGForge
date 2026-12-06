@@ -358,3 +358,78 @@ Known limitations:
 - Shared vectors are never garbage-collected.
 - Semantic chunking is still deferred.
 - Embedding and indexing are invoked explicitly until M6 orchestration.
+
+## 2026-12-06 - M5 retrieval and retrieval evaluation
+
+Implemented:
+
+- the `terms@1` analyzer, and a content-addressed lexical index (`lexical_texts`,
+  `lexical_postings`, `lexical_index_sets`) built by the idempotent
+  `lexical_indexing` stage, with digest verification, advisory locks, and retry
+- BM25 (Lucene IDF, `k1 = 1.2`, `b = 0.75`) over corpus-relative statistics;
+  vector search through the model's Qdrant collection, filtered to the corpus;
+  hybrid retrieval with reciprocal rank fusion (k = 60)
+- a reranker registry: `proximity@1` (built in, deterministic) and pinned
+  cross-encoders declared in settings (`ml` extra, loaded lazily)
+- the corpus rule: one chunk set per active document's current version under a
+  chunking configuration, so deleted documents and old versions are excluded
+  even though their Qdrant points remain
+- retrieval configuration fingerprints, and recorded runs and hits with a corpus
+  digest; evaluation runs with dataset SHA-256 and per-question metrics
+- Recall@K, Precision@K, MRR, and nDCG@K at chunk level, plus document Recall@K
+  and MRR; a 32-question dataset over this repository's documentation
+- `ragforge build` (every stage for files or directories, sequentially),
+  `lexical-index`, `retrieve`, `rerankers`, and `evaluate-retrieval`
+- five API endpoints and two metrics
+- migration `0006`, ADR-012, and `docs/retrieval.md`
+
+Verified locally on 2026-12-06:
+
+- Ruff format and check passed, and strict mypy passed on 52 source files.
+- 135 unit tests and 60 integration tests passed. The backing services were
+  PostgreSQL 17 and Qdrant 1.15.4. As in M4, the object store was the moto
+  S3-compatible server on port 9000, because the MinIO image could not be
+  pulled here.
+- The integration tests cover:
+  - lexical indexing: idempotence, reuse of texts across versions, integrity
+    failures, and request errors
+  - BM25 scores against a hand-computed formula
+  - each method ranking the expected document first
+  - recorded runs read back identically, and deterministic repeats
+  - the corpus following new versions, deletions, and document filters
+  - partly indexed corpora reported, not searched
+  - the evaluator end-to-end
+  - the API, the CLI, and the `0006` downgrade, reapply, and refusal while runs
+    exist
+
+Benchmark run:
+
+- Database: a separate one, `ragforge_bench`.
+- Build: `ragforge build README.md RAGForge_Blueprint.md docs` ran every stage
+  on 17 files.
+- Evaluation: `ragforge evaluate-retrieval examples/retrieval/ragforge-docs.jsonl`
+  gave, at K = 10:
+
+  | Configuration | R@10 | MRR | nDCG@10 |
+  | --- | ---: | ---: | ---: |
+  | bm25 | 0.875 | 0.577 | 0.647 |
+  | vector | 0.547 | 0.305 | 0.337 |
+  | hybrid | 0.812 | 0.515 | 0.568 |
+  | hybrid+proximity | 0.844 | 0.597 | 0.636 |
+
+- A rerun gave identical numbers.
+
+The vector side uses `hashing@1`, which is lexical, so the comparison is between
+lexical signals. Hybrid fusion is not shown to help here, and a semantic-model
+comparison remains to be run where weights can be downloaded.
+
+Remote CI has not yet run these changes.
+
+Known limitations:
+
+- BM25 scoring runs in Python over postings fetched from PostgreSQL.
+- The Qdrant corpus filter lists every chunk set ID in the corpus.
+- No stemming or stop words.
+- Cross-encoders and real embedding models are unverified against real weights.
+- Postings, like vectors, are never garbage-collected.
+- `ragforge build` is sequential until M6 orchestration.

@@ -28,6 +28,17 @@ class SentenceTransformerSpec(BaseModel):
     device: str | None = Field(default=None, description="cpu, cuda, ...; not fingerprinted")
 
 
+class CrossEncoderSpec(BaseModel):
+    """A pinned Sentence Transformers cross-encoder that the reranker registry may select."""
+
+    name: str = Field(pattern=MODEL_NAME, description="Registry name, e.g. ms-marco-minilm")
+    version: int = Field(default=1, ge=1)
+    model_name: str = Field(min_length=1)
+    revision: str = Field(min_length=7, description="Immutable commit hash of the model repository")
+    max_input_tokens: int = Field(gt=0)
+    device: str | None = Field(default=None, description="cpu, cuda, ...; not fingerprinted")
+
+
 class Settings(BaseSettings):
     """Settings loaded from RAGFORGE_* environment variables or .env."""
 
@@ -50,6 +61,11 @@ class Settings(BaseSettings):
     default_embedding_model: str = Field(default="hashing", pattern=r"^[a-z0-9_-]+(@[0-9]+)?$")
     sentence_transformer_models: list[SentenceTransformerSpec] = Field(default_factory=list)
     indexing_max_attempts: int = Field(default=3, ge=1, le=10)
+    lexical_indexing_max_attempts: int = Field(default=3, ge=1, le=10)
+    retrieval_candidate_depth: int = Field(default=100, ge=1, le=1000)
+    retrieval_rrf_k: int = Field(default=60, ge=1, le=1000)
+    rerank_depth: int = Field(default=50, ge=1, le=1000)
+    cross_encoder_models: list[CrossEncoderSpec] = Field(default_factory=list)
     qdrant_url: str = "http://localhost:6333"
     qdrant_collection_prefix: str = Field(default="ragforge", pattern=r"^[a-z][a-z0-9_-]{0,31}$")
     qdrant_timeout_seconds: int = Field(default=10, gt=0)

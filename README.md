@@ -16,9 +16,10 @@ See [RAGForge_Blueprint.md](RAGForge_Blueprint.md) for the project blueprint and
 | M2 | Parsing, normalization, and data quality into Silver | Done |
 | M3 | Versioned chunking into Gold | Done |
 | M4 | Incremental embeddings and vector indexing | Done |
+| M5 | BM25, vector, hybrid retrieval, reranking, and retrieval evaluation | Done |
 
-On 2026-12-06, Ruff and strict mypy (45 source files) passed, along with 126 unit
-tests and 49 integration tests run locally against PostgreSQL 17, an S3-compatible
+On 2026-12-06, Ruff and strict mypy (52 source files) passed, along with 135 unit
+tests and 60 integration tests run locally against PostgreSQL 17, an S3-compatible
 object store, and Qdrant 1.15.4.
 [DEVELOPMENT_LOG.md](DEVELOPMENT_LOG.md) records what each milestone was verified against.
 
@@ -142,3 +143,35 @@ Transformers models can be declared in settings (`ml` extra). Qdrant holds one
 collection per model and is rebuilt from PostgreSQL. Re-indexing writes only
 missing points. See [docs/embeddings.md](docs/embeddings.md) and
 [ADR-011](docs/adrs/011-content-addressed-embeddings.md).
+
+## M5 retrieval and retrieval evaluation
+
+Build every stage for a set of files, then query them:
+
+```powershell
+uv run ragforge build README.md RAGForge_Blueprint.md docs
+uv run ragforge retrieve "is Qdrant the source of truth" --reranker proximity
+uv run ragforge retrieve "exponential backoff" --method bm25 --json
+uv run ragforge evaluate-retrieval examples/retrieval/ragforge-docs.jsonl --k 10
+curl.exe -X POST http://127.0.0.1:8000/retrieve -H "Content-Type: application/json" -d '{\"query\": \"backoff\"}'
+```
+
+Retrieval searches the current version of every active document. The methods are
+BM25 over a content-addressed lexical index in PostgreSQL, vector search in
+Qdrant, or a hybrid fused with reciprocal rank fusion, optionally reranked.
+Every query records its configuration fingerprint, a corpus digest, and its
+ranked hits.
+
+On 32 labelled questions over this repository's documentation (K = 10):
+
+| Configuration | R@10 | MRR | nDCG@10 |
+| --- | ---: | ---: | ---: |
+| bm25 | 0.875 | 0.577 | 0.647 |
+| vector (`hashing@1`) | 0.547 | 0.305 | 0.337 |
+| hybrid | 0.812 | 0.515 | 0.568 |
+| hybrid + `proximity@1` | 0.844 | 0.597 | 0.636 |
+
+The default embedding model hashes word features, so these results compare
+lexical signals; real embedding models could not be downloaded here. See
+[docs/retrieval.md](docs/retrieval.md) and
+[ADR-012](docs/adrs/012-recorded-retrieval.md).

@@ -71,3 +71,13 @@ chunking rejections.
 keyed by model and chunk text digest rather than by chunk, so unchanged text is
 never embedded twice (ADR-011). `QuarantineRecord` gains `chunk_set_id`, set for
 embedding rejections.
+
+## Version-one changes in M5
+
+`RetrievalQuery.text` is limited to 4096 characters. `RetrievalHit` adds
+`document_id`, `version_id`, and `retriever_ranks` (rank in each first-stage
+list, plus `first_stage` when reranked). `RetrievalRun` drops `run_id`, because a
+query is not a pipeline run, and adds `correlation_id`, the configuration
+`fingerprint`, `corpus_sha256`, `chunk_set_count`, and `duration_seconds`.
+`EvaluationExample.example_id` is a dataset-scoped string, not a UUID, and
+`relevant_evidence` lists passages that mark relevant chunks (ADR-012).

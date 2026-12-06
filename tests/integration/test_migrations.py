@@ -318,3 +318,51 @@ def test_embedding_constraints_enforce_vector_shape_and_scope(database: Engine) 
         config = Config("alembic.ini")
         config.attributes["connection"] = connection
         command.downgrade(config, "0004")
+
+
+@pytest.mark.integration
+def test_retrieval_migration_downgrades_reapplies_and_keeps_recorded_runs(
+    database: Engine,
+) -> None:
+    with database.begin() as connection:
+        config = Config("alembic.ini")
+        config.attributes["connection"] = connection
+        command.downgrade(config, "0005")
+        assert not inspect(connection).has_table("lexical_postings")
+        assert "ix_chunks_text" not in {
+            i["name"] for i in inspect(connection).get_indexes("chunks")
+        }
+        command.upgrade(config, "head")
+        for table in ("lexical_texts", "retrieval_runs", "retrieval_hits", "evaluation_runs"):
+            assert inspect(connection).has_table(table)
+
+    fingerprint = "a" * 64
+    with database.begin() as connection:
+        connection.execute(
+            text(
+                "INSERT INTO retrieval_configurations (fingerprint, method, configuration) "
+                "VALUES (:f, 'bm25', '{}')"
+            ),
+            {"f": fingerprint},
+        )
+        connection.execute(
+            text(
+                "INSERT INTO retrieval_runs (retrieval_run_id, correlation_id, fingerprint, "
+                "query_text, query_limit, filters, corpus_sha256, chunk_set_count, "
+                "duration_seconds) VALUES (:id, :id, :f, 'q', 10, '{}', :f, 0, 0)"
+            ),
+            {"id": uuid4(), "f": fingerprint},
+        )
+    with pytest.raises(IntegrityError), database.begin() as connection:
+        connection.execute(
+            text(
+                "INSERT INTO retrieval_configurations (fingerprint, method, configuration) "
+                "VALUES (:f, 'magic', '{}')"
+            ),
+            {"f": "b" * 64},
+        )
+    # Recorded runs are evidence for benchmark results; the downgrade refuses to drop them.
+    with pytest.raises(DBAPIError, match="refuses to discard"), database.begin() as connection:
+        config = Config("alembic.ini")
+        config.attributes["connection"] = connection
+        command.downgrade(config, "0005")

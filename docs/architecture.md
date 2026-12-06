@@ -42,6 +42,11 @@ flowchart LR
     EmbedDecision -->|yes| Vectors[(embedding set and content-addressed vectors)]
     EmbedDecision -->|no| Quarantine
     Vectors -->|verify, upsert missing points| Index[(Qdrant: one collection per model)]
+    Gold -->|verify digest, analyze new texts| Lexical[(lexical postings)]
+    Query[Query] --> Retrieval{BM25 / vector / hybrid + rerank}
+    Lexical --> Retrieval
+    Index --> Retrieval
+    Retrieval -->|ranked chunks| Runs[(retrieval_runs and hits)]
 ```
 
 Each stage records a pipeline run and one row per attempt. Bronze objects are
@@ -56,3 +61,9 @@ chunk sets, each chunk set to its embedding sets, and each embedding set to its
 vector collection. See [ingestion.md](ingestion.md),
 [normalization.md](normalization.md), [chunking.md](chunking.md), and
 [embeddings.md](embeddings.md).
+
+Retrieval reads Gold, never Qdrant alone. PostgreSQL defines the corpus, which
+is the current version of every active document. BM25 scores content-addressed
+postings, and vector search filters Qdrant on the corpus's chunk sets. Every
+query is recorded with its configuration fingerprint and corpus digest (ADR-012,
+[retrieval.md](retrieval.md)).
