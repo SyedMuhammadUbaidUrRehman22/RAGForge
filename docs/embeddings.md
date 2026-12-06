@@ -156,7 +156,8 @@ Metrics: `ragforge_stage_runs_total{stage="embedding"|"indexing", status}`,
 - Sentence Transformers support is unit-tested with a fake model. Loading real
   weights was not verified, because this environment cannot reach the model hub.
 - Points of deleted documents stay in Qdrant until M6 reconciliation. Embedding
-  and indexing refuse deleted documents, and retrieval (M5) must filter them out.
+  and indexing refuse deleted documents. Retrieval excludes them by filtering on
+  the corpus's chunk sets (see [retrieval.md](retrieval.md)).
 - Vectors in `embedding_vectors` are never garbage-collected. They are shared,
   so deleting a chunk set leaves them in place.
 - Semantic chunking is still deferred. With `hashing@1` it would measure lexical

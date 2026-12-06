@@ -28,6 +28,13 @@ POINTS_INDEXED = Counter(
     "ragforge_vector_points_indexed_total", "Points written to the vector index", ("model",)
 )
 
+RETRIEVALS = Counter(
+    "ragforge_retrieval_requests_total", "Retrieval queries", ("method", "reranked")
+)
+RETRIEVAL_DURATION = Histogram(
+    "ragforge_retrieval_duration_seconds", "Retrieval query duration", ("method",)
+)
+
 
 def configure_logging(level: str = "INFO") -> None:
     """Configure JSON logging once at process startup."""
@@ -82,6 +89,11 @@ def record_embeddings(model: str, generated: int, reused: int) -> None:
 
 def record_points(model: str, count: int) -> None:
     POINTS_INDEXED.labels(model=model).inc(count)
+
+
+def record_retrieval(method: str, reranked: bool, duration_seconds: float) -> None:
+    RETRIEVALS.labels(method=method, reranked=str(reranked).lower()).inc()
+    RETRIEVAL_DURATION.labels(method=method).observe(duration_seconds)
 
 
 def metrics_response() -> tuple[bytes, str]:

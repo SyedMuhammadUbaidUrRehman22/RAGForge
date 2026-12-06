@@ -2,7 +2,7 @@
 
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
-from typing import Annotated
+from typing import Annotated, Any
 from uuid import UUID
 
 from fastapi import Body, FastAPI, Header, Query, Request, UploadFile
@@ -26,18 +26,23 @@ from ragforge.domain.contracts import (
     NormalizationRecord,
     NormalizedDocument,
     QuarantineRecord,
+    RetrievalRun,
 )
 from ragforge.domain.errors import ArtifactIntegrityError, ConflictError, NotFoundError
 from ragforge.embeddings.indexing import IndexingResult, IndexingService
 from ragforge.embeddings.models import EmbedderInfo
 from ragforge.embeddings.service import MAX_PAGE as EMBEDDING_PAGE
 from ragforge.embeddings.service import EmbeddingResult, EmbeddingService
+from ragforge.evaluation.retrieval import RetrievalEvaluator
 from ragforge.ingestion.service import IngestionResult, IngestionService, upload_uri
 from ragforge.observability import configure_logging, metrics_response
 from ragforge.processing.chunking import MAX_CHUNK_SIZE, MIN_CHUNK_SIZE, ChunkerInfo
 from ragforge.processing.chunking.service import MAX_PAGE, ChunkingResult, ChunkingService
 from ragforge.processing.parsers import ParserInfo
 from ragforge.processing.service import NormalizationResult, NormalizationService
+from ragforge.retrieval.lexical import LexicalIndexResult, LexicalIndexService
+from ragforge.retrieval.rerankers import RerankerInfo
+from ragforge.retrieval.service import RetrievalRequest, RetrievalResult, RetrievalService
 from ragforge.storage import qdrant
 
 VERSION_SELECTOR = r"^[a-z0-9_-]+(@[0-9]+)?$"
@@ -92,6 +97,8 @@ def create_app(
     chunking: ChunkingService | None = None,
     embedding: EmbeddingService | None = None,
     indexing: IndexingService | None = None,
+    lexical: LexicalIndexService | None = None,
+    retrieval: RetrievalService | None = None,
 ) -> FastAPI:
     @asynccontextmanager
     async def lifespan(app: FastAPI) -> AsyncIterator[None]:
@@ -109,6 +116,10 @@ def create_app(
         app.state.embedding = embedding or EmbeddingService(ingestion.engine, ingestion.settings)
         app.state.indexing = indexing or IndexingService(
             ingestion.engine, qdrant.make_client(ingestion.settings), ingestion.settings
+        )
+        app.state.lexical = lexical or LexicalIndexService(ingestion.engine, ingestion.settings)
+        app.state.retrieval = retrieval or RetrievalService(
+            ingestion.engine, app.state.indexing.client, ingestion.settings
         )
         try:
             yield
@@ -170,6 +181,14 @@ def create_app(
     def indexing_of(request: Request) -> IndexingService:
         indexer: IndexingService = request.app.state.indexing
         return indexer
+
+    def lexical_of(request: Request) -> LexicalIndexService:
+        indexer: LexicalIndexService = request.app.state.lexical
+        return indexer
+
+    def retrieval_of(request: Request) -> RetrievalService:
+        retriever: RetrievalService = request.app.state.retrieval
+        return retriever
 
     @app.post("/documents", response_model=IngestionResult)
     def ingest_document(
@@ -311,6 +330,34 @@ def create_app(
     @app.get("/embedding/models", response_model=list[EmbeddingModelRecord])
     def embedding_models(request: Request) -> list[EmbeddingModelRecord]:
         return embedding_of(request).models()
+
+    @app.post("/chunk-sets/{chunk_set_id}/lexical-index", response_model=LexicalIndexResult)
+    def lexical_index(
+        request: Request,
+        chunk_set_id: UUID,
+        x_correlation_id: Annotated[UUID | None, Header()] = None,
+    ) -> LexicalIndexResult:
+        return lexical_of(request).index(chunk_set_id, x_correlation_id)
+
+    @app.post("/retrieve", response_model=RetrievalResult)
+    def retrieve(
+        request: Request,
+        body: RetrievalRequest,
+        x_correlation_id: Annotated[UUID | None, Header()] = None,
+    ) -> RetrievalResult:
+        return retrieval_of(request).retrieve(body, correlation_id=x_correlation_id)
+
+    @app.get("/retrieval-runs/{retrieval_run_id}", response_model=RetrievalRun)
+    def retrieval_run(request: Request, retrieval_run_id: UUID) -> RetrievalRun:
+        return retrieval_of(request).retrieval_run(retrieval_run_id)
+
+    @app.get("/rerankers", response_model=list[RerankerInfo])
+    def rerankers(request: Request) -> list[RerankerInfo]:
+        return retrieval_of(request).reranker_info()
+
+    @app.get("/evaluation-runs")
+    def evaluation_runs(request: Request) -> list[dict[str, Any]]:
+        return RetrievalEvaluator(retrieval_of(request)).runs()
 
     @app.get("/health")
     def health(request: Request) -> dict[str, str]:

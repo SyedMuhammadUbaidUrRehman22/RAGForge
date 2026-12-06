@@ -1,0 +1,32 @@
+{"id": "q01", "question": "Which store is the authoritative control plane, and which one can be rebuilt?", "documents": ["docs/adrs/001-authoritative-storage.md"], "evidence": ["PostgreSQL is the control-plane source of truth"]}
+{"id": "q02", "question": "How is a document version identified?", "documents": ["docs/adrs/002-document-identity.md"], "evidence": ["identifies one content SHA-256 beneath that document"]}
+{"id": "q03", "question": "What happens if a quarantined document is requested again with the same configuration?", "documents": ["docs/normalization.md"], "evidence": ["repeating the same request returns the existing record without reading Bronze"]}
+{"id": "q04", "question": "Which invisible characters does canonicalization delete?", "documents": ["docs/normalization.md"], "evidence": ["zero-width spaces, word joiners, and soft hyphens"]}
+{"id": "q05", "question": "Is front matter parsed as YAML?", "documents": ["docs/normalization.md"], "evidence": ["YAML is never evaluated"]}
+{"id": "q06", "question": "Can the upload API read files from the server's disk?", "documents": ["docs/ingestion.md"], "evidence": ["The API accepts uploaded bytes, never a request to read a server-side path"]}
+{"id": "q07", "question": "What is the largest document ingestion accepts by default?", "documents": ["docs/ingestion.md"], "evidence": ["The default document limit is 100 MiB"]}
+{"id": "q08", "question": "How are concurrent ingestions of one document kept consistent?", "documents": ["docs/ingestion.md"], "evidence": ["Each document uses a PostgreSQL transaction advisory lock"]}
+{"id": "q09", "question": "What does deleting a document keep?", "documents": ["docs/ingestion.md"], "evidence": ["retains original bytes and version history"]}
+{"id": "q10", "question": "Why are chunks derived from the Silver artifact instead of the document version?", "documents": ["docs/chunking.md", "docs/adrs/010-versioned-chunk-sets.md"], "evidence": ["several Silver artifacts"]}
+{"id": "q11", "question": "Which chunker splits only where it must and keeps paragraphs whole?", "documents": ["docs/chunking.md"], "evidence": ["cuts only where needed: a paragraph that fits stays whole"]}
+{"id": "q12", "question": "Does an abbreviation such as Dr. end a sentence?", "documents": ["docs/chunking.md"], "evidence": ["does not end a sentence after a single letter"]}
+{"id": "q13", "question": "Which database check proves a chunk is an exact slice of the text?", "documents": ["docs/chunking.md", "docs/adrs/010-versioned-chunk-sets.md"], "evidence": ["length(text) = end_offset - start_offset"]}
+{"id": "q14", "question": "What happens to a chunk that is longer than the embedding model's input limit?", "documents": ["docs/embeddings.md", "docs/adrs/011-content-addressed-embeddings.md"], "evidence": ["replaces silent truncation with a quarantine record", "quarantined rather than truncated"]}
+{"id": "q15", "question": "Are vectors regenerated for unchanged paragraphs of a new version?", "documents": ["docs/embeddings.md"], "evidence": ["generates only the missing ones"]}
+{"id": "q16", "question": "How does the hashing embedding model turn words into a vector?", "documents": ["docs/embeddings.md"], "evidence": ["into signed buckets with BLAKE2b"]}
+{"id": "q17", "question": "How is the ID of a point in the vector index chosen?", "documents": ["docs/embeddings.md"], "evidence": ["A point's ID is its chunk ID"]}
+{"id": "q18", "question": "How is a vector collection repaired after points are lost?", "documents": ["docs/embeddings.md"], "evidence": ["reads vectors from PostgreSQL in pages of 256"]}
+{"id": "q19", "question": "In what binary format are embedding vectors stored?", "documents": ["docs/embeddings.md", "docs/adrs/011-content-addressed-embeddings.md"], "evidence": ["little-endian float32"]}
+{"id": "q20", "question": "Which vector database responses are treated as transient and retried?", "documents": ["docs/embeddings.md"], "evidence": ["429, and 5xx responses are retried"]}
+{"id": "q21", "question": "Why does the compose file use a Chainguard build of the object store?", "documents": ["docs/ingestion.md"], "evidence": ["was removed from Docker Hub"]}
+{"id": "q22", "question": "Where are original bytes stored in the Bronze bucket?", "documents": ["docs/ingestion.md"], "evidence": ["bronze/<document UUID>/<SHA-256>"]}
+{"id": "q23", "question": "How are PDF pages located in the normalized text?", "documents": ["docs/normalization.md"], "evidence": ["each page becomes a source span"]}
+{"id": "q24", "question": "Which encoding wins when single-byte detection is ambiguous?", "documents": ["docs/normalization.md"], "evidence": ["preferring Windows-1252 when plausible"]}
+{"id": "q25", "question": "What failure should the final demonstration provoke on purpose?", "documents": ["RAGForge_Blueprint.md"], "evidence": ["intentionally kill an embedding worker"]}
+{"id": "q26", "question": "Which metrics should retrieval evaluation report?", "documents": ["RAGForge_Blueprint.md"], "evidence": ["Precision@K"]}
+{"id": "q27", "question": "Should the vector database be the source of truth?", "documents": ["RAGForge_Blueprint.md", "docs/adrs/001-authoritative-storage.md"], "evidence": ["Qdrant should not be your source of truth", "Qdrant is a rebuildable retrieval index"]}
+{"id": "q28", "question": "Should every service be deployed from the first day?", "documents": ["RAGForge_Blueprint.md"], "evidence": ["don't deploy everything on day one"]}
+{"id": "q29", "question": "Why do Silver artifacts contain no run IDs or timestamps?", "documents": ["docs/adrs/009-deterministic-silver-artifacts.md"], "evidence": ["excludes run IDs and timestamps"]}
+{"id": "q30", "question": "Where are processing failures recorded, as opposed to validation failures?", "documents": ["docs/adrs/006-failure-records.md"], "evidence": ["Processing failures are recorded on stage attempts"]}
+{"id": "q31", "question": "How do pipeline stages call each other before orchestration exists?", "documents": ["docs/adrs/005-typed-synchronous-contracts.md"], "evidence": ["initially call each other synchronously"]}
+{"id": "q32", "question": "What makes ingesting identical bytes twice idempotent?", "documents": ["docs/adrs/003-idempotency.md"], "evidence": ["SHA-256 of original bytes provides content idempotency"]}

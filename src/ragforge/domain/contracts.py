@@ -279,29 +279,40 @@ class LineageEdge(Contract):
 
 
 class RetrievalQuery(Contract):
-    text: str = Field(min_length=1)
+    text: str = Field(min_length=1, max_length=4096)
     limit: int = Field(default=10, gt=0, le=100)
     filters: dict[str, Any] = Field(default_factory=dict)
 
 
 class RetrievalHit(Contract):
+    """One ranked chunk. `retriever_ranks` holds its rank in each first-stage ranking."""
+
+    rank: int = Field(gt=0)
     chunk_id: UUID
     document_id: UUID
     version_id: UUID
     score: float
-    rank: int = Field(gt=0)
+    retriever_ranks: dict[str, int] = Field(default_factory=dict)
 
 
 class RetrievalRun(Contract):
+    """A recorded query: configuration fingerprint, corpus digest, and ranked hits."""
+
     retrieval_run_id: UUID
-    run_id: UUID
+    correlation_id: UUID
+    fingerprint: Sha256
+    corpus_sha256: Sha256
+    chunk_set_count: int = Field(ge=0)
     query: RetrievalQuery
     hits: list[RetrievalHit]
+    duration_seconds: float = Field(ge=0)
     created_at: datetime
 
 
 class EvaluationExample(Contract):
-    example_id: UUID
+    example_id: str = Field(pattern=r"^[A-Za-z0-9_.-]{1,64}$")
     question: str = Field(min_length=1)
     relevant_document_ids: list[UUID] = Field(default_factory=list)
     relevant_chunk_ids: list[UUID] = Field(default_factory=list)
+    # Exact passages: a chunk of a relevant document is relevant when it contains one.
+    relevant_evidence: list[str] = Field(default_factory=list)
