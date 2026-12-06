@@ -9,27 +9,36 @@ from fastapi import Body, FastAPI, Header, Query, Request, UploadFile
 from fastapi.responses import JSONResponse, Response
 from minio.error import S3Error
 from pydantic import BaseModel, Field
+from qdrant_client.http.exceptions import ResponseHandlingException, UnexpectedResponse
 from sqlalchemy.exc import SQLAlchemyError
 from urllib3.exceptions import HTTPError
 
 from ragforge.config import get_settings
 from ragforge.domain.contracts import (
     Chunk,
+    ChunkEmbedding,
     ChunkingConfiguration,
     ChunkSetRecord,
     Document,
     DocumentVersion,
+    EmbeddingModelRecord,
+    EmbeddingSetRecord,
     NormalizationRecord,
     NormalizedDocument,
     QuarantineRecord,
 )
 from ragforge.domain.errors import ArtifactIntegrityError, ConflictError, NotFoundError
+from ragforge.embeddings.indexing import IndexingResult, IndexingService
+from ragforge.embeddings.models import EmbedderInfo
+from ragforge.embeddings.service import MAX_PAGE as EMBEDDING_PAGE
+from ragforge.embeddings.service import EmbeddingResult, EmbeddingService
 from ragforge.ingestion.service import IngestionResult, IngestionService, upload_uri
 from ragforge.observability import configure_logging, metrics_response
 from ragforge.processing.chunking import MAX_CHUNK_SIZE, MIN_CHUNK_SIZE, ChunkerInfo
 from ragforge.processing.chunking.service import MAX_PAGE, ChunkingResult, ChunkingService
 from ragforge.processing.parsers import ParserInfo
 from ragforge.processing.service import NormalizationResult, NormalizationService
+from ragforge.storage import qdrant
 
 VERSION_SELECTOR = r"^[a-z0-9_-]+(@[0-9]+)?$"
 
@@ -62,10 +71,27 @@ class ChunkRequest(BaseModel):
     )
 
 
+class EmbedRequest(BaseModel):
+    model: str | None = Field(
+        default=None,
+        max_length=64,
+        pattern=VERSION_SELECTOR,
+        description="Embedding model name (latest version) or name@version; defaults to hashing",
+    )
+
+
+class IndexRequest(BaseModel):
+    force: bool = Field(
+        default=False, description="Upsert points even when the collection already holds them"
+    )
+
+
 def create_app(
     service: IngestionService | None = None,
     normalization: NormalizationService | None = None,
     chunking: ChunkingService | None = None,
+    embedding: EmbeddingService | None = None,
+    indexing: IndexingService | None = None,
 ) -> FastAPI:
     @asynccontextmanager
     async def lifespan(app: FastAPI) -> AsyncIterator[None]:
@@ -80,9 +106,15 @@ def create_app(
         app.state.chunking = chunking or ChunkingService(
             ingestion.engine, ingestion.objects, ingestion.settings
         )
+        app.state.embedding = embedding or EmbeddingService(ingestion.engine, ingestion.settings)
+        app.state.indexing = indexing or IndexingService(
+            ingestion.engine, qdrant.make_client(ingestion.settings), ingestion.settings
+        )
         try:
             yield
         finally:
+            if indexing is None:
+                app.state.indexing.client.close()
             if service is None:
                 ingestion.engine.dispose()
 
@@ -110,7 +142,13 @@ def create_app(
     async def unavailable(request: Request, error: Exception) -> JSONResponse:
         return JSONResponse(status_code=503, content={"detail": "Storage unavailable"})
 
-    for error_type in (SQLAlchemyError, S3Error, HTTPError):
+    for error_type in (
+        SQLAlchemyError,
+        S3Error,
+        HTTPError,
+        ResponseHandlingException,
+        UnexpectedResponse,
+    ):
         app.add_exception_handler(error_type, unavailable)
 
     def ingestion_of(request: Request) -> IngestionService:
@@ -124,6 +162,14 @@ def create_app(
     def chunking_of(request: Request) -> ChunkingService:
         chunker: ChunkingService = request.app.state.chunking
         return chunker
+
+    def embedding_of(request: Request) -> EmbeddingService:
+        embedder: EmbeddingService = request.app.state.embedding
+        return embedder
+
+    def indexing_of(request: Request) -> IndexingService:
+        indexer: IndexingService = request.app.state.indexing
+        return indexer
 
     @app.post("/documents", response_model=IngestionResult)
     def ingest_document(
@@ -220,6 +266,51 @@ def create_app(
     @app.get("/chunking/configurations", response_model=list[ChunkingConfiguration])
     def chunking_configurations(request: Request) -> list[ChunkingConfiguration]:
         return chunking_of(request).configurations()
+
+    @app.post("/chunk-sets/{chunk_set_id}/embed", response_model=EmbeddingResult)
+    def embed(
+        request: Request,
+        chunk_set_id: UUID,
+        body: Annotated[EmbedRequest | None, Body()] = None,
+        x_correlation_id: Annotated[UUID | None, Header()] = None,
+    ) -> EmbeddingResult:
+        options = body or EmbedRequest()
+        return embedding_of(request).embed(chunk_set_id, options.model, x_correlation_id)
+
+    @app.get("/chunk-sets/{chunk_set_id}/embedding-sets", response_model=list[EmbeddingSetRecord])
+    def embedding_sets(request: Request, chunk_set_id: UUID) -> list[EmbeddingSetRecord]:
+        return embedding_of(request).embedding_sets(chunk_set_id)
+
+    @app.get("/embedding-sets/{embedding_set_id}", response_model=EmbeddingSetRecord)
+    def embedding_set(request: Request, embedding_set_id: UUID) -> EmbeddingSetRecord:
+        return embedding_of(request).embedding_set(embedding_set_id)
+
+    @app.get("/embedding-sets/{embedding_set_id}/vectors", response_model=list[ChunkEmbedding])
+    def embedding_vectors(
+        request: Request,
+        embedding_set_id: UUID,
+        offset: Annotated[int, Query(ge=0)] = 0,
+        limit: Annotated[int, Query(ge=1, le=EMBEDDING_PAGE)] = 100,
+    ) -> list[ChunkEmbedding]:
+        return embedding_of(request).vectors(embedding_set_id, offset, limit)
+
+    @app.post("/embedding-sets/{embedding_set_id}/index", response_model=IndexingResult)
+    def index(
+        request: Request,
+        embedding_set_id: UUID,
+        body: Annotated[IndexRequest | None, Body()] = None,
+        x_correlation_id: Annotated[UUID | None, Header()] = None,
+    ) -> IndexingResult:
+        options = body or IndexRequest()
+        return indexing_of(request).index(embedding_set_id, options.force, x_correlation_id)
+
+    @app.get("/embedders", response_model=list[EmbedderInfo])
+    def embedders(request: Request) -> list[EmbedderInfo]:
+        return embedding_of(request).embedders()
+
+    @app.get("/embedding/models", response_model=list[EmbeddingModelRecord])
+    def embedding_models(request: Request) -> list[EmbeddingModelRecord]:
+        return embedding_of(request).models()
 
     @app.get("/health")
     def health(request: Request) -> dict[str, str]:

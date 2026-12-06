@@ -19,6 +19,15 @@ CHUNKS_CREATED = Counter(
     "ragforge_chunks_created_total", "Chunks persisted in new chunk sets", ("chunker",)
 )
 
+EMBEDDINGS = Counter(
+    "ragforge_embeddings_total",
+    "Chunk vectors in new embedding sets, by whether they were generated or reused",
+    ("model", "source"),
+)
+POINTS_INDEXED = Counter(
+    "ragforge_vector_points_indexed_total", "Points written to the vector index", ("model",)
+)
+
 
 def configure_logging(level: str = "INFO") -> None:
     """Configure JSON logging once at process startup."""
@@ -64,6 +73,15 @@ def record_quarantine(stage: str, rules: list[str]) -> None:
 
 def record_chunks(chunker: str, count: int) -> None:
     CHUNKS_CREATED.labels(chunker=chunker).inc(count)
+
+
+def record_embeddings(model: str, generated: int, reused: int) -> None:
+    EMBEDDINGS.labels(model=model, source="generated").inc(generated)
+    EMBEDDINGS.labels(model=model, source="reused").inc(reused)
+
+
+def record_points(model: str, count: int) -> None:
+    POINTS_INDEXED.labels(model=model).inc(count)
 
 
 def metrics_response() -> tuple[bytes, str]:

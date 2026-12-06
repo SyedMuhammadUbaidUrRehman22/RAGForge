@@ -3,8 +3,29 @@
 from functools import lru_cache
 from typing import Literal
 
-from pydantic import Field, SecretStr
+from pydantic import BaseModel, Field, SecretStr
 from pydantic_settings import BaseSettings, SettingsConfigDict
+
+MODEL_NAME = r"^[a-z0-9][a-z0-9_-]{0,47}$"
+
+
+class SentenceTransformerSpec(BaseModel):
+    """A pinned Sentence Transformers model that the embedding registry may select.
+
+    Every field is part of the model's fingerprint. `revision` must name an immutable
+    Hugging Face commit so that the same registry entry always loads the same weights.
+    """
+
+    name: str = Field(pattern=MODEL_NAME, description="Registry name, e.g. e5-small-v2")
+    version: int = Field(default=1, ge=1)
+    model_name: str = Field(min_length=1, description="Hub repository, e.g. intfloat/e5-small-v2")
+    revision: str = Field(min_length=7, description="Immutable commit hash of the model repository")
+    dimension: int = Field(gt=0, le=65536)
+    max_input_tokens: int = Field(gt=0, description="Inputs longer than this are rejected")
+    document_prefix: str = ""
+    query_prefix: str = ""
+    normalize: bool = True
+    device: str | None = Field(default=None, description="cpu, cuda, ...; not fingerprinted")
 
 
 class Settings(BaseSettings):
@@ -24,7 +45,14 @@ class Settings(BaseSettings):
     normalization_max_attempts: int = Field(default=3, ge=1, le=10)
     chunking_max_attempts: int = Field(default=3, ge=1, le=10)
     retry_backoff_seconds: float = Field(default=0.5, ge=0)
+    embedding_max_attempts: int = Field(default=3, ge=1, le=10)
+    embedding_batch_size: int = Field(default=64, ge=1, le=4096)
+    default_embedding_model: str = Field(default="hashing", pattern=r"^[a-z0-9_-]+(@[0-9]+)?$")
+    sentence_transformer_models: list[SentenceTransformerSpec] = Field(default_factory=list)
+    indexing_max_attempts: int = Field(default=3, ge=1, le=10)
     qdrant_url: str = "http://localhost:6333"
+    qdrant_collection_prefix: str = Field(default="ragforge", pattern=r"^[a-z][a-z0-9_-]{0,31}$")
+    qdrant_timeout_seconds: int = Field(default=10, gt=0)
     log_level: Literal["DEBUG", "INFO", "WARNING", "ERROR", "CRITICAL"] = "INFO"
 
 

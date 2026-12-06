@@ -12,7 +12,9 @@ The executable version-one contracts live in `ragforge.domain.contracts`.
 | `ChunkingConfiguration` | Registry entry for one chunking configuration: chunker, tokenizer, size, overlap, canonical JSON |
 | `ChunkSetRecord` | All chunks of one Silver artifact under one configuration: counts, digest, producing run |
 | `Chunk` | Gold record: an exact slice of Silver text with offsets, token count, and SHA-256 |
-| `EmbeddingRecord` | Model-specific vector state and input fingerprint |
+| `EmbeddingModelRecord` | Registry entry for one embedding model configuration: provider, weights revision, dimension, distance, input limit, canonical JSON |
+| `EmbeddingSetRecord` | Vectors of one chunk set under one embedding configuration: counts, new vectors, digest, producing run |
+| `ChunkEmbedding` | One chunk's float32 vector and its SHA-256 |
 | `PipelineRun`, `StageAttempt` | Run identity, status, timing, and durable failure details |
 | `QuarantineRecord`, `Violation` | Rejected input with stage, run, fingerprint, reason, and failed rules |
 | `LineageEdge` | Explicit provenance between records |
@@ -29,16 +31,20 @@ normalization_id = UUIDv5(version_id, "normalization:" + fingerprint)
 quarantine_id    = UUIDv5(stage input, "quarantine:" + stage + ":" + fingerprint)
 chunk_set_id     = UUIDv5(normalization_id, "chunking:" + fingerprint)
 chunk_id         = UUIDv5(chunk_set_id, "chunk:" + chunk index)
+model_id         = UUIDv5(embedding-model namespace, "embedding-model:" + model fingerprint)
+embedding_set_id = UUIDv5(chunk_set_id, "embedding:" + fingerprint)
+vector key       = (model_id, chunk text SHA-256)
 edge_id          = UUIDv5(lineage namespace, parent + child + transformation)
 ```
 
-The stage input is the document version for normalization and the Silver
-artifact (`normalization_id`) for chunking.
+The stage input is the document version for normalization, the Silver
+artifact (`normalization_id`) for chunking, and the chunk set for embedding.
 
 PostgreSQL enforces source identity, content-version, normalization
-`(version, fingerprint)`, quarantine `(version, normalization, stage, fingerprint)`,
+`(version, fingerprint)`, quarantine `(version, normalization, chunk set, stage, fingerprint)`,
 chunking-configuration `fingerprint`, chunk-set `(normalization, fingerprint)`,
-chunk `(chunk set, index)`, stage-attempt, embedding-input, and lineage uniqueness.
+chunk `(chunk set, index)`, embedding-model `fingerprint`, vector `(model, text digest)`,
+embedding-set `(chunk set, fingerprint)`, stage-attempt, and lineage uniqueness.
 
 ## Version-one changes in M2
 
@@ -57,3 +63,11 @@ have several Silver artifacts with different text (ADR-010). `Chunk` gains
 `fingerprint` (replacing `chunker_fingerprint`). `ChunkingConfiguration` and
 `ChunkSetRecord` are new. `QuarantineRecord` gains `normalization_id`, set for
 chunking rejections.
+
+## Version-one changes in M4
+
+`EmbeddingRecord` was defined in M0 but unused; it is replaced by
+`EmbeddingModelRecord`, `EmbeddingSetRecord`, and `ChunkEmbedding`. Vectors are
+keyed by model and chunk text digest rather than by chunk, so unchanged text is
+never embedded twice (ADR-011). `QuarantineRecord` gains `chunk_set_id`, set for
+embedding rejections.

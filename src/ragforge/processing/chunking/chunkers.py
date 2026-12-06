@@ -285,7 +285,7 @@ class ChunkerRegistry:
 
 
 def default_registry() -> ChunkerRegistry:
-    """Version-one chunkers; semantic chunking waits for embeddings (M4)."""
+    """Version-one chunkers. Semantic chunking is deferred: see docs/embeddings.md."""
 
     registry = ChunkerRegistry()
     registry.register(FixedTokenChunker())

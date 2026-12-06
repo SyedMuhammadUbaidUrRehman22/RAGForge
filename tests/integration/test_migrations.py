@@ -199,3 +199,122 @@ def test_chunk_constraints_enforce_ownership_and_exact_slices(database: Engine) 
         config = Config("alembic.ini")
         config.attributes["connection"] = connection
         command.downgrade(config, "0003")
+
+
+@pytest.mark.integration
+def test_embedding_migration_downgrades_and_reapplies(database: Engine) -> None:
+    with database.begin() as connection:
+        config = Config("alembic.ini")
+        config.attributes["connection"] = connection
+        command.downgrade(config, "0004")
+        assert inspect(connection).has_table("embedding_records")
+        assert not inspect(connection).has_table("embedding_vectors")
+        command.upgrade(config, "head")
+        assert not inspect(connection).has_table("embedding_records")
+        columns = {c["name"] for c in inspect(connection).get_columns("quarantine_records")}
+    assert "chunk_set_id" in columns
+
+
+@pytest.mark.integration
+def test_embedding_constraints_enforce_vector_shape_and_scope(database: Engine) -> None:
+    document, version, normalization, chunk_set, run, model = (uuid4() for _ in range(6))
+    digest = "a" * 64
+    with database.begin() as connection:
+        _insert(connection, "documents", document_id=document, source="t", source_uri="t://d")
+        _insert(
+            connection,
+            "document_versions",
+            version_id=version,
+            document_id=document,
+            content_sha256=digest,
+            storage_uri="s3://b/k",
+            mime_type="text/plain",
+        )
+        _insert(connection, "pipeline_runs", run_id=run, correlation_id=run, status="succeeded")
+        _insert(
+            connection,
+            "normalized_documents",
+            normalization_id=normalization,
+            document_id=document,
+            version_id=version,
+            run_id=run,
+            parser_version="text@1",
+            schema_version="1",
+            fingerprint=digest,
+            title="t",
+            char_count=10,
+            text_sha256=digest,
+            storage_uri="s3://b/n",
+            artifact_sha256=digest,
+            artifact_bytes=10,
+        )
+        connection.execute(
+            text(
+                "INSERT INTO chunking_configurations (fingerprint, chunker_version, "
+                "tokenizer_version, chunk_size, overlap, configuration) "
+                "VALUES (:f, 'fixed@1', 'words@1', 8, 2, '{}')"
+            ),
+            {"f": digest},
+        )
+        _insert(
+            connection,
+            "chunk_sets",
+            chunk_set_id=chunk_set,
+            normalization_id=normalization,
+            document_id=document,
+            version_id=version,
+            fingerprint=digest,
+            run_id=run,
+            chunk_count=1,
+            token_count=2,
+            chunks_sha256=digest,
+        )
+        connection.execute(
+            text(
+                "INSERT INTO embedding_models (model_id, model, provider, model_name, dimension, "
+                "distance, normalized, fingerprint, configuration) VALUES (:id, 'hashing@1', "
+                "'ragforge', 'feature-hashing', 2, 'cosine', true, :f, '{}')"
+            ),
+            {"id": model, "f": digest},
+        )
+    vector = {
+        "model_id": model,
+        "text_sha256": digest,
+        "vector_sha256": digest,
+        "norm": 1.0,
+        "run_id": run,
+    }
+    for bad in (
+        {"dimension": 2, "vector": b"\x00" * 4},  # bytes do not hold two float32 values
+        {"dimension": 3, "vector": b"\x00" * 12},  # not the model's dimension
+    ):
+        with pytest.raises(IntegrityError), database.begin() as connection:
+            _insert(connection, "embedding_vectors", **vector, **bad)
+    with database.begin() as connection:
+        _insert(connection, "embedding_vectors", **vector, dimension=2, vector=b"\x00" * 8)
+
+    # Embedding quarantine is scoped to its chunk set.
+    quarantine = {
+        "run_id": run,
+        "document_id": document,
+        "version_id": version,
+        "stage": "embedding",
+        "fingerprint": digest,
+        "reason": "r",
+    }
+    with pytest.raises(IntegrityError), database.begin() as connection:
+        _insert(connection, "quarantine_records", quarantine_id=uuid4(), **quarantine)
+    with database.begin() as connection:
+        _insert(
+            connection,
+            "quarantine_records",
+            quarantine_id=uuid4(),
+            **quarantine,
+            chunk_set_id=chunk_set,
+        )
+
+    # The older schema cannot hold vectors, so the downgrade refuses to discard them.
+    with pytest.raises(DBAPIError, match="refuses to discard"), database.begin() as connection:
+        config = Config("alembic.ini")
+        config.attributes["connection"] = connection
+        command.downgrade(config, "0004")

@@ -170,14 +170,60 @@ class ChunkSetRecord(Contract):
     created_at: datetime
 
 
-class EmbeddingRecord(Contract):
-    chunk_id: UUID
-    model_id: str
+class EmbeddingModelRecord(Contract):
+    """Registry entry for one immutable embedding model configuration.
+
+    `fingerprint` is the SHA-256 of `configuration` as canonical sorted-key JSON, and
+    `model_id = UUIDv5(model namespace, fingerprint)`. A model whose weights, prefixes,
+    dimension, or input limit change is a new entry; existing vectors keep the old one.
+    """
+
+    model_id: UUID
+    model: str  # registry selector name@version
+    provider: str
+    model_name: str
+    revision: str | None = None
     dimension: int = Field(gt=0)
-    vector_reference: str | None = None
-    status: RecordStatus
-    generated_at: datetime | None = None
-    input_fingerprint: str
+    distance: str
+    normalized: bool
+    max_input_tokens: int | None = Field(default=None, gt=0)
+    fingerprint: Sha256
+    configuration: dict[str, JsonValue]
+    created_at: datetime
+
+
+class EmbeddingSetRecord(Contract):
+    """Control-plane row for the vectors of one chunk set under one embedding configuration.
+
+    Vectors are content-addressed by `(model_id, chunk text SHA-256)` and shared
+    between sets; `new_vector_count` counts the vectors this set added.
+    """
+
+    embedding_set_id: UUID
+    chunk_set_id: UUID
+    document_id: UUID
+    version_id: UUID
+    run_id: UUID
+    fingerprint: Sha256
+    model_id: UUID
+    model: str
+    dimension: int = Field(gt=0)
+    vector_count: int = Field(gt=0)
+    unique_text_count: int = Field(gt=0)
+    new_vector_count: int = Field(ge=0)
+    vectors_sha256: Sha256
+    created_at: datetime
+
+
+class ChunkEmbedding(Contract):
+    """One chunk's vector. `vector_sha256` covers the stored little-endian float32 bytes."""
+
+    chunk_id: UUID
+    chunk_index: int = Field(ge=0)
+    text_sha256: Sha256
+    model_id: UUID
+    vector: list[float]
+    vector_sha256: Sha256
 
 
 class PipelineRun(Contract):
@@ -214,6 +260,7 @@ class QuarantineRecord(Contract):
     document_id: UUID | None = None
     version_id: UUID | None = None
     normalization_id: UUID | None = None  # the rejected input of the chunking stage
+    chunk_set_id: UUID | None = None  # the rejected input of the embedding stage
     stage: str
     fingerprint: Sha256
     reason: str

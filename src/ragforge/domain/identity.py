@@ -10,6 +10,7 @@ import orjson
 
 SOURCE_NAMESPACE = UUID("8894ca87-70db-4b93-9a65-c9bc677c23e1")
 LINEAGE_NAMESPACE = UUID("25144e7c-2625-4fc0-a094-278cbf8d05b9")
+EMBEDDING_MODEL_NAMESPACE = UUID("5a0f3f8e-6d0b-4f43-9a51-4f1c2c7e8b6d")
 SHA256_PATTERN = re.compile(r"^[0-9a-f]{64}$")
 
 
@@ -63,11 +64,25 @@ def normalization_id(version: UUID, fingerprint: str) -> UUID:
     return uuid5(version, f"normalization:{fingerprint}")
 
 
+def embedding_model_id(model_fingerprint: str) -> UUID:
+    """Identify one immutable embedding model configuration in the registry."""
+
+    _require_sha256(model_fingerprint, "model_fingerprint")
+    return uuid5(EMBEDDING_MODEL_NAMESPACE, f"embedding-model:{model_fingerprint}")
+
+
+def embedding_set_id(chunk_set: UUID, fingerprint: str) -> UUID:
+    """Identify the vectors of one chunk set under one embedding configuration."""
+
+    _require_sha256(fingerprint, "fingerprint")
+    return uuid5(chunk_set, f"embedding:{fingerprint}")
+
+
 def quarantine_id(stage_input: UUID, stage: str, fingerprint: str) -> UUID:
     """Identify the rejection of one stage input by one stage configuration.
 
-    The input is the document version for normalization and the normalization
-    (Silver artifact) for chunking.
+    The input is the document version for normalization, the normalization
+    (Silver artifact) for chunking, and the chunk set for embedding.
     """
 
     _require_sha256(fingerprint, "fingerprint")
