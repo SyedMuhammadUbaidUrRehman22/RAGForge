@@ -3,7 +3,7 @@
 A stage supplies a deterministic attempt function. This module records the run
 and one `stage_attempts` row per attempt, retries transient storage and
 connection failures with exponential backoff, and fails the run only after the
-last attempt. Normalization and chunking share it so their failure semantics match.
+last attempt. Every stage shares it so their failure semantics match.
 """
 
 from collections.abc import Callable, Mapping
@@ -14,6 +14,7 @@ from uuid import UUID, uuid4
 
 import structlog
 from minio.error import S3Error
+from qdrant_client.http.exceptions import ResponseHandlingException, UnexpectedResponse
 from sqlalchemy import Connection, Engine
 from sqlalchemy.exc import OperationalError
 from structlog.contextvars import bound_contextvars
@@ -30,6 +31,7 @@ AttemptFunction = Callable[[UUID, UUID, float], Outcome]
 PERMANENT_S3_CODES = frozenset(
     {"NoSuchKey", "NoSuchBucket", "AccessDenied", "InvalidAccessKeyId", "SignatureDoesNotMatch"}
 )
+TRANSIENT_HTTP_STATUS = frozenset({408, 429, 500, 502, 503, 504})
 logger = structlog.get_logger()
 
 
@@ -46,7 +48,12 @@ def is_transient(error: BaseException) -> bool:
 
     if isinstance(error, S3Error):
         return error.code not in PERMANENT_S3_CODES
-    return isinstance(error, HTTPError | OperationalError | ConnectionError | TimeoutError)
+    if isinstance(error, UnexpectedResponse):
+        return error.status_code in TRANSIENT_HTTP_STATUS
+    return isinstance(
+        error,
+        HTTPError | OperationalError | ConnectionError | TimeoutError | ResponseHandlingException,
+    )
 
 
 def persistable_message(stage: str, error: BaseException) -> str:

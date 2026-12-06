@@ -8,9 +8,12 @@ import pytest
 from alembic import command
 from alembic.config import Config
 from minio import Minio
+from qdrant_client import QdrantClient
 from sqlalchemy import Engine, create_engine, text
 
 from ragforge.config import Settings
+from ragforge.embeddings.indexing import IndexingService
+from ragforge.embeddings.service import EmbeddingService
 from ragforge.ingestion.service import IngestionService
 from ragforge.processing.chunking.service import ChunkingService
 from ragforge.processing.service import NormalizationService
@@ -77,3 +80,27 @@ def normalization(ingestion: IngestionService) -> NormalizationService:
 @pytest.fixture
 def chunking(ingestion: IngestionService) -> ChunkingService:
     return ChunkingService(ingestion.engine, ingestion.objects, ingestion.settings)
+
+
+@pytest.fixture
+def embedding(ingestion: IngestionService) -> EmbeddingService:
+    return EmbeddingService(ingestion.engine, ingestion.settings)
+
+
+@pytest.fixture
+def indexing(ingestion: IngestionService) -> Iterator[IndexingService]:
+    url = os.getenv("RAGFORGE_TEST_QDRANT_URL")
+    if not url:
+        pytest.skip("set RAGFORGE_TEST_QDRANT_URL to run vector-index integration tests")
+    settings = ingestion.settings.model_copy(
+        update={"qdrant_url": url, "qdrant_collection_prefix": "test_" + uuid4().hex[:20]}
+    )
+    client = QdrantClient(url=url, check_compatibility=False)
+    service = IndexingService(ingestion.engine, client, settings)
+    try:
+        yield service
+    finally:
+        for collection in client.get_collections().collections:
+            if collection.name.startswith(settings.qdrant_collection_prefix + "_"):
+                client.delete_collection(collection.name)
+        client.close()

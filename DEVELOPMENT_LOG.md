@@ -264,3 +264,97 @@ Known limitations:
 - Chunk sets are built in memory.
 - Semantic chunking is deferred until embeddings exist.
 - Chunking is invoked explicitly until M6 orchestration.
+
+## 2026-12-06 - M4 incremental embeddings and vector indexing
+
+Implemented:
+
+- an embedding model interface with a version-aware registry; `hashing@1`, a
+  dependency-free deterministic feature-hashing model (the default); and pinned
+  Sentence Transformers models declared in settings and loaded lazily (`ml` extra)
+- an embedding model registry (`embedding_models`) and configuration registry
+  (`embedding_configurations`), with `model_id` derived from the model fingerprint
+- content-addressed vectors (`embedding_vectors`, keyed by model and chunk text
+  SHA-256) stored as little-endian float32 with a SHA-256 and norm, and embedding
+  sets that record which chunk set was embedded under which configuration
+- input and vector validation rules (`input_tokens`, `dimension`, `finite`,
+  `norm`) with embedding-stage quarantine scoped to the chunk set
+- idempotent, self-healing Qdrant indexing: one collection per model, point ID =
+  chunk ID, provenance payloads, writes only when points are missing
+- lineage edges from chunk sets to embedding sets and from embedding sets to
+  vector collections; Qdrant 408/429/5xx and connection errors are transient
+- migration `0005`, ADR-011, `docs/embeddings.md`, the `ragforge embed`, `index`,
+  and `embedders` commands, seven API endpoints, and two metrics
+
+Decisions:
+
+- Vectors are keyed by `(model_id, text_sha256)`, not by chunk. Chunk IDs change
+  whenever a version, parser, or chunking configuration changes; text often does
+  not. The 0001 `embedding_records` table is replaced, guarded to refuse a
+  non-empty table.
+- A chunk longer than the model's input limit, counted by the model's tokenizer,
+  quarantines the chunk set rather than being truncated. This closes the M3
+  limitation that `words@1` only approximates subword counts.
+- Model errors fail the run instead of quarantining: they are defects, not data.
+- Vectors live in PostgreSQL `bytea` (about 1.5 KiB each at 384 dimensions).
+  Qdrant stores no text and is rebuilt from PostgreSQL.
+- `hashing@1` uses only correctly rounded IEEE operations in a fixed order; a
+  unit test pins the bytes of one vector, so an unversioned change fails.
+- Sentence Transformers specs must name an immutable revision. No default
+  model hash is shipped, because none could be verified from this environment.
+- The Qdrant client (1.19) skips its version check against the pinned server
+  (1.15.4), which would otherwise make a request when services start.
+
+Local verification (Linux cloud container, Python 3.12, Docker Engine 29.9.3,
+PostgreSQL 17, Qdrant 1.15.4):
+
+```text
+ruff format --check / ruff check   passed (69 files)
+mypy (strict)                       45 source files passed
+pytest tests/unit                   126 passed (12 embedding)
+pytest tests/integration            49 passed (13 embedding/indexing, 2 migration)
+alembic upgrade head                0004 -> 0005 (head) on the development database
+```
+
+The pinned MinIO image (`cgr.dev`) and the model hub were blocked by this
+environment's network policy. Integration tests therefore ran against `moto`'s
+S3-compatible server on port 9000 instead of MinIO; the full M1-M3 suite also
+passed against it. CI still uses the pinned MinIO image.
+
+The integration tests cover:
+
+- traceability to chunks, float32 round-tripping, digests, the model registry,
+  lineage, and reruns that read nothing
+- reuse across a new document version, a second document with the same text, and
+  a parallel model; the model is not called when every text is cached
+- quarantine for over-long inputs and NaN vectors, once per configuration
+- transient retry, model defects failing without partial output, and tampered
+  vectors or chunks failing without retry
+- a failed commit leaving no vectors, sets, or registry rows
+- concurrent requests creating one embedding set
+- request errors recording no runs, the API, and the CLI
+- indexing: idempotence, payloads, nearest-neighbour lookup, restoring a deleted
+  point, a mismatched collection, and an unavailable Qdrant retried with backoff
+- `0005` downgrade and reapply, and the vector-length, dimension, and quarantine
+  constraints
+
+A manual run used the development database, Qdrant, and the S3 stand-in.
+`RAGForge_Blueprint.md` was ingested, normalized, and chunked into 15 chunks.
+`ragforge embed` created an embedding set of 15 new vectors; a rerun returned
+`unchanged`. `ragforge index` wrote 15 points to `ragforge_hashing-1_232a6ab6bf7a`;
+a rerun returned `unchanged`. After one sentence was edited and the file
+ingested again, the new version's 15 chunks needed 1 new vector. On a uvicorn
+server, `/health`, `/embedding/models`, a forced `POST /embedding-sets/{id}/index`,
+and `/metrics` responded as expected.
+
+Remote CI has not yet run these changes. The TestClient/httpx and AnyIO
+deprecation warnings from M1 remain.
+
+Known limitations:
+
+- Loading real Sentence Transformers weights is unverified; the wrapper is
+  tested with a fake model.
+- Points of deleted documents stay in Qdrant until M6 reconciliation.
+- Shared vectors are never garbage-collected.
+- Semantic chunking is still deferred.
+- Embedding and indexing are invoked explicitly until M6 orchestration.

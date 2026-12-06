@@ -15,10 +15,11 @@ See [RAGForge_Blueprint.md](RAGForge_Blueprint.md) for the project blueprint and
 | M1 | Idempotent ingestion into Bronze | Done |
 | M2 | Parsing, normalization, and data quality into Silver | Done |
 | M3 | Versioned chunking into Gold | Done |
-| M4 | Incremental embeddings and vector indexing | Next |
+| M4 | Incremental embeddings and vector indexing | Done |
 
-On 2026-12-04, Ruff and strict mypy (38 source files) passed, along with 114 unit
-tests and 34 integration tests run locally against PostgreSQL 17 and MinIO.
+On 2026-12-06, Ruff and strict mypy (45 source files) passed, along with 126 unit
+tests and 49 integration tests run locally against PostgreSQL 17, an S3-compatible
+object store, and Qdrant 1.15.4.
 [DEVELOPMENT_LOG.md](DEVELOPMENT_LOG.md) records what each milestone was verified against.
 
 ## Development environment
@@ -41,6 +42,7 @@ uv run mypy
 uv run pytest tests/unit
 $env:RAGFORGE_TEST_DATABASE_URL = "postgresql+psycopg://ragforge:ragforge_dev@localhost:5432/ragforge"
 $env:RAGFORGE_TEST_MINIO_ENDPOINT = "localhost:9000"
+$env:RAGFORGE_TEST_QDRANT_URL = "http://localhost:6333"
 uv run pytest tests/integration
 ```
 
@@ -117,3 +119,26 @@ within a document at a paragraph break and none inside a word. `fixed@1` ended
 [docs/chunking.md](docs/chunking.md) for the chunkers, identity, validation rules,
 APIs, and full benchmark results, and
 [ADR-010](docs/adrs/010-versioned-chunk-sets.md) for the storage decision.
+
+## M4 incremental embeddings and vector indexing
+
+Embed a chunk set (`ragforge chunk` prints the `chunk_set_id`), then write the
+vectors to Qdrant:
+
+```powershell
+uv run ragforge embed <chunk-set-uuid>
+uv run ragforge index <embedding-set-uuid>
+uv run ragforge embedders
+curl.exe -X POST http://127.0.0.1:8000/chunk-sets/<chunk-set-uuid>/embed
+```
+
+Vectors are stored once per model and chunk text digest, so only text that has
+never been embedded by that model is sent to it. After one sentence of a 15-chunk
+document changed, its new version needed 1 new vector. Chunks longer than the
+model's input limit are quarantined instead of truncated, and vectors must have
+the right dimension, be finite, and have unit length. The default model,
+`hashing@1`, is deterministic and needs no download. Pinned Sentence
+Transformers models can be declared in settings (`ml` extra). Qdrant holds one
+collection per model and is rebuilt from PostgreSQL. Re-indexing writes only
+missing points. See [docs/embeddings.md](docs/embeddings.md) and
+[ADR-011](docs/adrs/011-content-addressed-embeddings.md).

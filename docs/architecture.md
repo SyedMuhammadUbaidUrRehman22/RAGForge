@@ -38,13 +38,21 @@ flowchart LR
     Silver -->|verify SHA-256, tokenize, chunk, validate| ChunkDecision{valid?}
     ChunkDecision -->|yes| Gold[(Gold: chunk set and chunks in PostgreSQL)]
     ChunkDecision -->|no| Quarantine
+    Gold -->|verify digest, reuse cached vectors, embed missing, validate| EmbedDecision{valid?}
+    EmbedDecision -->|yes| Vectors[(embedding set and content-addressed vectors)]
+    EmbedDecision -->|no| Quarantine
+    Vectors -->|verify, upsert missing points| Index[(Qdrant: one collection per model)]
 ```
 
 Each stage records a pipeline run and one row per attempt. Bronze objects are
 keyed by content hash; Silver objects by `normalization_id`, which derives from
 the version and configuration fingerprint (ADR-009). A chunk set derives from a
 Silver artifact and its chunking configuration fingerprint, and its chunks are
-exact slices of the Silver text (ADR-010). Lineage edges connect each document
-version to its Silver records and each Silver record to its chunk sets. See
-[ingestion.md](ingestion.md), [normalization.md](normalization.md), and
-[chunking.md](chunking.md).
+exact slices of the Silver text (ADR-010). Vectors are stored once per model and
+chunk text digest; an embedding set records which chunk set was embedded under
+which model and rules, and Qdrant is rebuilt from it (ADR-011). Lineage edges
+connect each document version to its Silver records, each Silver record to its
+chunk sets, each chunk set to its embedding sets, and each embedding set to its
+vector collection. See [ingestion.md](ingestion.md),
+[normalization.md](normalization.md), [chunking.md](chunking.md), and
+[embeddings.md](embeddings.md).

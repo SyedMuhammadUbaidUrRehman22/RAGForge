@@ -49,7 +49,7 @@ from ragforge.storage.objects import make_client, read_verified
 STAGE = "chunking"
 MAX_PAGE = 1000
 
-_CHUNK_COLUMNS = (
+CHUNK_COLUMNS = (
     "c.chunk_id, c.chunk_set_id, s.normalization_id, c.document_id, c.version_id, "
     "c.chunk_index, c.text, c.text_sha256, c.token_count, c.start_offset, c.end_offset, "
     "s.fingerprint FROM chunks c JOIN chunk_sets s ON s.chunk_set_id = c.chunk_set_id"
@@ -444,7 +444,7 @@ class ChunkingService:
                 raise NotFoundError("Chunk set", chunk_set)
             rows = connection.execute(
                 text(
-                    f"SELECT {_CHUNK_COLUMNS} WHERE c.chunk_set_id = :id "
+                    f"SELECT {CHUNK_COLUMNS} WHERE c.chunk_set_id = :id "
                     "ORDER BY c.chunk_index LIMIT :limit OFFSET :offset"
                 ),
                 {"id": chunk_set, "limit": limit, "offset": offset},
@@ -455,7 +455,7 @@ class ChunkingService:
         with self.engine.connect() as connection:
             row = (
                 connection.execute(
-                    text(f"SELECT {_CHUNK_COLUMNS} WHERE c.chunk_id = :id"), {"id": chunk}
+                    text(f"SELECT {CHUNK_COLUMNS} WHERE c.chunk_id = :id"), {"id": chunk}
                 )
                 .mappings()
                 .first()

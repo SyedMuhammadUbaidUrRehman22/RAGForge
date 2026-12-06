@@ -73,7 +73,8 @@ ended at, so when no whole sentence fits the budget there is no overlap.
 chunks tend to end at paragraph breaks. `sentence@1` always cuts into sentences
 and fills chunks across paragraphs. Line breaks rank below sentences, so
 hard-wrapped text (plain text files, PDF lines) is cut at sentence ends rather
-than at visual line ends. Semantic chunking is deferred until embeddings exist (M4).
+than at visual line ends. Semantic chunking remains deferred after M4: the built-in
+`hashing@1` model measures lexical overlap, not meaning (see [embeddings.md](embeddings.md)).
 
 Sentence detection (shared by both structure-aware chunkers) ends a sentence
 after `.`, `!`, `?`, or an ellipsis and any closing quotes or brackets, when

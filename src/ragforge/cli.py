@@ -8,6 +8,9 @@ import typer
 
 from ragforge.config import get_settings
 from ragforge.domain.errors import ConflictError, NotFoundError
+from ragforge.embeddings.indexing import IndexingService
+from ragforge.embeddings.models import default_registry as default_embedders
+from ragforge.embeddings.service import EmbeddingService
 from ragforge.ingestion.service import IngestionService
 from ragforge.observability import configure_logging
 from ragforge.processing.chunking import (
@@ -123,6 +126,63 @@ def list_chunkers() -> None:
     """List registered chunker versions; the default is marked."""
     for info in default_chunkers().describe():
         typer.echo(info.model_dump_json())
+
+
+@app.command()
+def embed(
+    chunk_set_id: UUID,
+    model: str | None = None,
+    correlation_id: UUID | None = None,
+) -> None:
+    """Embed every chunk of a chunk set (a chunk_set_id from `chunk`), or quarantine it.
+
+    MODEL is a name (latest version) or name@version; the default is hashing. Vectors
+    already stored for the same model and chunk text are reused, not regenerated.
+    Re-running with the same input and configuration does no new work.
+    """
+    settings = get_settings()
+    configure_logging(settings.log_level)
+    service = EmbeddingService.from_settings(settings)
+    try:
+        result = service.embed(chunk_set_id, model, correlation_id)
+    except (NotFoundError, ConflictError, ValueError) as error:
+        typer.echo(f"error: {error}", err=True)
+        raise typer.Exit(2) from error
+    finally:
+        service.engine.dispose()
+    typer.echo(result.model_dump_json())
+
+
+@app.command("embedders")
+def list_embedders() -> None:
+    """List embedding models that can be selected; the default is marked."""
+    for info in default_embedders(get_settings()).describe():
+        typer.echo(info.model_dump_json())
+
+
+@app.command()
+def index(
+    embedding_set_id: UUID,
+    force: Annotated[bool, typer.Option("--force")] = False,
+    correlation_id: UUID | None = None,
+) -> None:
+    """Write an embedding set's vectors to its model's Qdrant collection.
+
+    Points the collection already holds are not rewritten unless --force is given;
+    missing points are restored from PostgreSQL.
+    """
+    settings = get_settings()
+    configure_logging(settings.log_level)
+    service = IndexingService.from_settings(settings)
+    try:
+        result = service.index(embedding_set_id, force, correlation_id)
+    except (NotFoundError, ConflictError, ValueError) as error:
+        typer.echo(f"error: {error}", err=True)
+        raise typer.Exit(2) from error
+    finally:
+        service.engine.dispose()
+        service.client.close()
+    typer.echo(result.model_dump_json())
 
 
 @app.command("benchmark-chunking")
