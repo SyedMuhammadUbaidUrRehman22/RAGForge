@@ -1,5 +1,7 @@
 # RAGForge
 
+[![Architecture diagram](https://gitdiagram.com/diagram-badge.svg)](https://gitdiagram.com/syedmuhammadubaidurrehman22/ragforge?utm_source=readme&utm_medium=badge)
+
 RAGForge is a production-oriented data infrastructure platform for continuously
 ingesting, versioning, processing, embedding, indexing, evaluating, and serving
 heterogeneous knowledge for RAG systems.
