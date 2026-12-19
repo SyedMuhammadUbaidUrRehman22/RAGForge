@@ -22,10 +22,12 @@ from ragforge.domain.errors import ArtifactIntegrityError, ConflictError, NotFou
 from ragforge.domain.identity import lineage_edge_id
 from ragforge.embeddings import vectors
 from ragforge.observability import record_points
-from ragforge.processing.stage import Outcome, run_stage, succeed
+from ragforge.processing.stage import Checkpoint, Outcome, run_stage, succeed
 from ragforge.storage import qdrant
+from ragforge.storage.runs import RunSubject
 
 STAGE = "indexing"
+TRANSFORMATION = f"{STAGE}:qdrant"
 BATCH_SIZE = 256
 
 _POINT_ROWS = (
@@ -71,6 +73,16 @@ class _Plan:
     collection: str
 
 
+def _collection_edge(plan: _Plan) -> UUID:
+    return lineage_edge_id(
+        "embedding_set",
+        str(plan.embedding_set_id),
+        "vector_collection",
+        plan.collection,
+        TRANSFORMATION,
+    )
+
+
 class IndexingService:
     def __init__(
         self,
@@ -109,6 +121,7 @@ class IndexingService:
             backoff_seconds=self.settings.retry_backoff_seconds,
             sleep=self.sleep,
             correlation_id=correlation_id,
+            subject=RunSubject("embedding_set", str(plan.embedding_set_id), plan.document_id),
             context={
                 "document_id": str(plan.document_id),
                 "embedding_set_id": str(plan.embedding_set_id),
@@ -129,6 +142,21 @@ class IndexingService:
             point_count=plan.vector_count,
             attempts=execution.attempts,
         )
+
+    def checkpoint(self, embedding_set: UUID) -> Checkpoint:
+        """Whether an embedding set was ever fully written to its collection.
+
+        Reads PostgreSQL only: the lineage edge is recorded after every point is
+        verified. Later drift in Qdrant is found and repaired by reconciliation.
+        """
+
+        plan = self._plan(embedding_set)
+        with self.engine.connect() as connection:
+            done = connection.scalar(
+                text("SELECT 1 FROM lineage_edges WHERE edge_id = :id"),
+                {"id": _collection_edge(plan)},
+            )
+        return Checkpoint(STAGE, embedding_set, embedding_set, None, "done" if done else "pending")
 
     def collection(self, model: str, model_id: UUID) -> str:
         return qdrant.collection_name(self.settings.qdrant_collection_prefix, model, model_id)
@@ -181,8 +209,6 @@ class IndexingService:
                     f"of chunk set {plan.chunk_set_id}"
                 )
             outcome = "created"
-        transformation = f"{STAGE}:qdrant"
-        parent = str(plan.embedding_set_id)
         with self.engine.begin() as connection:
             connection.execute(
                 text(
@@ -191,16 +217,10 @@ class IndexingService:
                     "'vector_collection', :child, :transformation) ON CONFLICT DO NOTHING"
                 ),
                 {
-                    "id": lineage_edge_id(
-                        "embedding_set",
-                        parent,
-                        "vector_collection",
-                        plan.collection,
-                        transformation,
-                    ),
-                    "parent": parent,
+                    "id": _collection_edge(plan),
+                    "parent": str(plan.embedding_set_id),
                     "child": plan.collection,
-                    "transformation": transformation,
+                    "transformation": TRANSFORMATION,
                 },
             )
             succeed(connection, run, attempt, started, outcome, written * plan.dimension * 4)

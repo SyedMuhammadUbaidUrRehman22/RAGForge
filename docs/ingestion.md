@@ -74,8 +74,9 @@ must use this service to preserve the immutable-object convention.
 
 Run/attempt success and the current-version pointer commit in one transaction.
 Failures are recorded separately. If the database is unavailable during failure
-recording, the durable run remains `running` and an error is logged; automatic
-reconciliation of abandoned runs belongs to M6. Concurrent different contents are
+recording, the durable run remains `running` and an error is logged; the `runs`
+reconciliation check later marks it failed as `AbandonedRun`
+([orchestration.md](orchestration.md)). Concurrent different contents are
 serialized; the last transaction to complete determines the current version.
 
 ## Verification

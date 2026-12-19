@@ -17,16 +17,18 @@ See [RAGForge_Blueprint.md](RAGForge_Blueprint.md) for the project blueprint and
 | M3 | Versioned chunking into Gold | Done |
 | M4 | Incremental embeddings and vector indexing | Done |
 | M5 | BM25, vector, hybrid retrieval, reranking, and retrieval evaluation | Done |
+| M6 | Dagster orchestration, resumable backfills, run history, and reconciliation | Done |
 
-On 2026-12-06, Ruff and strict mypy (52 source files) passed, along with 135 unit
-tests and 60 integration tests run locally against PostgreSQL 17, an S3-compatible
-object store, and Qdrant 1.15.4.
+On 2026-12-19, Ruff and strict mypy (56 source files) passed, along with 144 unit
+tests and 68 integration tests run locally against PostgreSQL 17, MinIO, and
+Qdrant 1.15.4.
 [DEVELOPMENT_LOG.md](DEVELOPMENT_LOG.md) records what each milestone was verified against.
 
 ## Development environment
 
 The repository uses Python 3.12, uv, Docker Compose, PostgreSQL, MinIO, and
-Qdrant. The `documents` extra provides the M2 parsers.
+Qdrant. The `documents` extra provides the M2 parsers; the `orchestration` extra
+provides Dagster (M6).
 
 ## Clean checkout
 
@@ -34,7 +36,7 @@ From PowerShell:
 
 ```powershell
 Copy-Item .env.example .env
-uv sync --extra dev --extra documents --locked
+uv sync --extra dev --extra documents --extra orchestration --locked
 docker compose up -d --wait
 uv run alembic upgrade head
 uv run ruff format --check src tests migrations
@@ -62,7 +64,7 @@ Install or restore the development dependency group with the project-local uv
 binary:
 
 ```powershell
-.\.tools\uv\uv.exe sync --extra dev --extra documents --locked
+.\.tools\uv\uv.exe sync --extra dev --extra documents --extra orchestration --locked
 ```
 
 Use `uv.lock` for reproducible development and CI installations. See
@@ -175,3 +177,28 @@ The default embedding model hashes word features, so these results compare
 lexical signals; real embedding models could not be downloaded here. See
 [docs/retrieval.md](docs/retrieval.md) and
 [ADR-012](docs/adrs/012-recorded-retrieval.md).
+
+## M6 orchestration and recovery
+
+Run every stage as partitioned Dagster assets, or resume and backfill from the CLI
+and API without Dagster:
+
+```powershell
+uv run dagster dev -m ragforge.orchestration.definitions
+uv run ragforge status <document-uuid>
+uv run ragforge backfill --date 2026-12-18
+uv run ragforge failures
+uv run ragforge reconcile --repair
+curl.exe http://127.0.0.1:8000/pipeline/failures
+```
+
+Each stage checks a metadata-only checkpoint first, so a failed document resumes
+at the failed stage, and a repeated backfill records no new runs. Every run
+records its stage, input, and document in PostgreSQL; `/pipeline/failures` lists
+inputs whose latest run failed, with attempt counts and first and last failure
+times. Reconciliation compares PostgreSQL with MinIO, the lexical index, and
+Qdrant, reports drift, and with `--repair` rebuilds what is derived: missing,
+altered, or stale points, a dropped collection, lost Silver artifacts, missing
+postings, and runs abandoned by a crash. See
+[docs/orchestration.md](docs/orchestration.md) and
+[ADR-013](docs/adrs/013-checkpointed-orchestration.md).

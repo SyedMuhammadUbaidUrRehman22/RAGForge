@@ -364,10 +364,9 @@ def test_cli_build_retrieve_and_evaluate(
     runner = CliRunner()
     with (
         patch("ragforge.cli.get_settings", return_value=settings),
-        patch("ragforge.cli.IngestionService.from_settings", return_value=services.ingestion),
-        patch("ragforge.cli.qdrant_client", return_value=services.indexing.client),
+        patch.object(Services, "from_settings", return_value=services),
+        patch.object(Services, "close"),
         patch("ragforge.cli.RetrievalService.from_settings", return_value=retrieval),
-        patch("ragforge.cli.LexicalIndexService.from_settings", return_value=services.lexical),
         patch.object(services.indexing.client, "close"),
         patch.object(services.ingestion.engine, "dispose"),
     ):

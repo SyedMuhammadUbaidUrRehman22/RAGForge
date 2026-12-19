@@ -26,8 +26,9 @@ from ragforge.domain.contracts import Chunk
 from ragforge.domain.errors import ArtifactIntegrityError, ConflictError, NotFoundError
 from ragforge.processing.chunking import chunks_digest
 from ragforge.processing.chunking.service import CHUNK_COLUMNS
-from ragforge.processing.stage import Outcome, run_stage, succeed
+from ragforge.processing.stage import Checkpoint, Outcome, run_stage, succeed
 from ragforge.retrieval.analyzer import DEFAULT_ANALYZER, Analyzer
+from ragforge.storage.runs import RunSubject
 
 STAGE = "lexical_indexing"
 DEFAULT_K1 = 1.2
@@ -85,6 +86,7 @@ class LexicalIndexService:
             backoff_seconds=self.settings.retry_backoff_seconds,
             sleep=self.sleep,
             correlation_id=correlation_id,
+            subject=RunSubject("chunk_set", str(source.chunk_set_id), source.document_id),
             context={
                 "document_id": str(source.document_id),
                 "chunk_set_id": str(source.chunk_set_id),
@@ -110,6 +112,17 @@ class LexicalIndexService:
             chunk_count=source.chunk_count,
             new_text_count=int(new or 0),
             attempts=execution.attempts,
+        )
+
+    def checkpoint(self, chunk_set: UUID) -> Checkpoint:
+        """Whether a chunk set already has postings under the analyzer. Reads metadata only.
+
+        The lexical index set is keyed by the chunk set, so that is also its output identity.
+        """
+
+        self._source(chunk_set)
+        return Checkpoint(
+            STAGE, chunk_set, chunk_set, None, "done" if self._indexed(chunk_set) else "pending"
         )
 
     def _source(self, chunk_set: UUID) -> _Source:

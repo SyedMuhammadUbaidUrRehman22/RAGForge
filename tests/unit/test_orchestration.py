@@ -1,0 +1,223 @@
+"""M6 orchestration logic that needs no running services."""
+
+from dataclasses import dataclass, field
+from datetime import UTC, datetime, timedelta
+from pathlib import Path
+from types import SimpleNamespace
+from typing import Any, cast
+from uuid import UUID, uuid4
+
+import pytest
+
+from ragforge.config import Settings
+from ragforge.ingestion.service import local_source
+from ragforge.orchestration.pipeline import (
+    STAGES,
+    DocumentChange,
+    DocumentPipeline,
+    Services,
+    Stage,
+    StageReport,
+)
+from ragforge.orchestration.reconciliation import ReconciliationReport
+from ragforge.processing.stage import checkpoint_state
+
+dg = pytest.importorskip("dagster")
+
+from ragforge.orchestration import definitions  # noqa: E402
+
+
+class ScriptedPipeline(DocumentPipeline):
+    """Returns a scripted status per stage instead of calling services."""
+
+    def __init__(self, statuses: dict[Stage, str]) -> None:
+        super().__init__(cast(Services, None))
+        self.statuses = statuses
+        self.calls: list[Stage] = []
+
+    def run_stage(
+        self, stage: Stage, document: UUID, correlation_id: UUID | None = None
+    ) -> StageReport:
+        self.calls.append(stage)
+        status = self.statuses.get(stage, "created")
+        return StageReport(stage=stage, document_id=document, status=status)  # type: ignore[arg-type]
+
+
+def test_pipeline_runs_in_dependency_order_and_stops_at_a_quarantine() -> None:
+    pipeline = ScriptedPipeline({"chunking": "quarantined"})
+    reports = pipeline.run(uuid4())
+    assert pipeline.calls == ["ingestion", "normalization", "chunking"]
+    assert [report.status for report in reports] == ["created", "created", "quarantined"]
+
+
+def test_a_blocked_branch_does_not_stop_its_sibling() -> None:
+    pipeline = ScriptedPipeline({"lexical_indexing": "skipped", "embedding": "quarantined"})
+    pipeline.run(uuid4())
+    assert pipeline.calls == list(STAGES[:-1])  # indexing waits on the quarantined embedding
+
+    pipeline = ScriptedPipeline({})
+    pipeline.run(uuid4(), stages=["indexing", "normalization"])
+    assert pipeline.calls == ["normalization", "indexing"]
+
+
+def test_checkpoint_states_follow_prior_outcomes() -> None:
+    assert checkpoint_state(None) == "pending"
+    assert checkpoint_state("unchanged") == "done"
+    assert checkpoint_state("created") == "done"
+    assert checkpoint_state("quarantined") == "quarantined"
+
+
+def test_local_source_reads_only_local_file_uris(tmp_path: Path) -> None:
+    file = tmp_path / "a b.md"
+    file.write_text("x")
+    assert local_source(file.resolve().as_uri()) == file.resolve()
+    assert local_source("upload://local/a.md") is None
+    assert local_source("file://server/share/a.md") is None
+
+
+def test_definitions_load_with_every_job_schedule_and_sensor() -> None:
+    defs = definitions.defs
+    assert {job.name for job in defs.resolve_all_job_defs()} >= {
+        "document_pipeline",
+        "document_processing",
+        "date_backfill_job",
+        "reconciliation_job",
+        "ingestion_job",
+        "retrieval_evaluation_job",
+    }
+    assets = {key.to_user_string() for key in defs.resolve_asset_graph().get_all_asset_keys()}
+    assert assets == {*definitions.ASSET_STAGES, "retrieval_evaluation"}
+    assert defs.resolve_sensor_def("document_sensor") is not None
+    for name in ("daily_documents_schedule", "reconciliation_schedule", "evaluation_schedule"):
+        schedule = defs.resolve_schedule_def(name)
+        assert schedule.default_status == dg.DefaultScheduleStatus.STOPPED
+    assert set(definitions.ASSET_STAGES.values()) == set(STAGES)
+
+
+def test_retry_policy_comes_from_settings() -> None:
+    policy = definitions.retry_policy(
+        Settings(_env_file=None, orchestration_max_retries=4, orchestration_retry_delay_seconds=2)
+    )
+    assert (policy.max_retries, policy.delay, policy.backoff) == (4, 2, dg.Backoff.EXPONENTIAL)
+
+
+@dataclass
+class _Raising:
+    error: Exception
+
+    def run_stage(self, *args: Any) -> StageReport:
+        raise self.error
+
+
+def test_transient_errors_are_retried_by_dagster_and_permanent_ones_are_not() -> None:
+    document, run = str(uuid4()), str(uuid4())
+
+    def platform(error: Exception) -> Any:
+        return SimpleNamespace(pipeline=_Raising(error))
+
+    with pytest.raises(ConnectionError):
+        definitions.run_document_stage(platform(ConnectionError("down")), "chunking", document, run)
+    with pytest.raises(dg.Failure) as failure:
+        definitions.run_document_stage(platform(ValueError("bad")), "chunking", document, run)
+    assert failure.value.allow_retries is False
+    assert "postgresql" not in (failure.value.description or "")
+    with pytest.raises(dg.Failure):
+        definitions.run_document_stage(platform(ConnectionError()), "chunking", "not-a-uuid", run)
+
+
+class _FlakyReconciler:
+    def __init__(self) -> None:
+        self.calls: list[dict[str, Any]] = []
+
+    def reconcile(self, **arguments: Any) -> ReconciliationReport:
+        self.calls.append(arguments)
+        if len(self.calls) == 1:
+            raise ConnectionError("blip")
+        return ReconciliationReport(
+            run_id=uuid4(),
+            correlation_id=arguments["correlation_id"],
+            repair=arguments["repair"],
+            finding_count=0,
+            repaired_count=0,
+            findings=[],
+            created_at=datetime.now(UTC),
+        )
+
+
+def test_operation_jobs_retry_transient_failures_but_not_bad_config() -> None:
+    _, reconciliation, _ = definitions.operation_jobs(dg.RetryPolicy(max_retries=1))
+    flaky = _FlakyReconciler()
+    resources = {definitions.RESOURCE: SimpleNamespace(reconciler=flaky)}
+
+    result = reconciliation.execute_in_process(
+        resources=resources, instance=dg.DagsterInstance.ephemeral()
+    )
+    assert result.success and len(flaky.calls) == 2
+    assert flaky.calls[1]["correlation_id"] == UUID(result.run_id)
+
+    refused = reconciliation.execute_in_process(
+        run_config={"ops": {"reconcile": {"config": {"checks": ["magic"]}}}},
+        resources=resources,
+        instance=dg.DagsterInstance.ephemeral(),
+        raise_on_error=False,
+    )
+    assert not refused.success and len(flaky.calls) == 2
+
+
+@dataclass
+class _Changes:
+    feed: list[DocumentChange]
+    since: list[datetime | None] = field(default_factory=list)
+
+    def changes(self, since: datetime | None, limit: int) -> list[DocumentChange]:
+        self.since.append(since)
+        return [change for change in self.feed if since is None or change.updated_at > since]
+
+
+def test_document_sensor_handles_each_change_once_across_its_overlap() -> None:
+    now = datetime(2026, 1, 1, tzinfo=UTC)
+    active, deleted = uuid4(), uuid4()
+    feed = [
+        DocumentChange(
+            document_id=active, current_version_id=uuid4(), lifecycle_state="active", updated_at=now
+        ),
+        DocumentChange(
+            document_id=deleted,
+            current_version_id=uuid4(),
+            lifecycle_state="deleted",
+            updated_at=now + timedelta(seconds=1),
+        ),
+    ]
+    source = _Changes(feed)
+    platform = cast(
+        definitions.Platform,
+        SimpleNamespace(pipeline=source, settings=Settings(_env_file=None)),
+    )
+    known: set[str] = set()
+
+    result, cursor = definitions.document_changes(
+        platform, definitions.SensorCursor.parse(None), known.__contains__
+    )
+    assert [request.partition_key for request in result.run_requests] == [str(active)]
+    assert result.dynamic_partitions_requests[0].partition_keys == [str(active)]
+    assert [event.partition for event in result.asset_events] == [str(active)]
+    assert cursor.after == now + timedelta(seconds=1)
+
+    # The next tick re-reads the overlap but emits nothing it has handled.
+    known.add(str(active))
+    again, cursor = definitions.document_changes(
+        platform, definitions.SensorCursor.parse(cursor.dump()), known.__contains__
+    )
+    assert source.since[-1] == now + timedelta(seconds=1) - timedelta(seconds=300)
+    assert not again.run_requests and not again.asset_events
+    assert not again.dynamic_partitions_requests
+
+    # Re-ingestion changes updated_at, which is a new change for the same partition.
+    feed.append(feed[0].model_copy(update={"updated_at": now + timedelta(minutes=10)}))
+    third, cursor = definitions.document_changes(
+        platform, definitions.SensorCursor.parse(cursor.dump()), known.__contains__
+    )
+    assert [request.partition_key for request in third.run_requests] == [str(active)]
+    assert not third.dynamic_partitions_requests
+    # Keys older than the overlap are forgotten, so the cursor stays small.
+    assert len(cursor.seen) == 1

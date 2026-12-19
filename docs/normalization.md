@@ -147,5 +147,6 @@ outcomes or `failed`), `ragforge_stage_duration_seconds`,
 - Single-byte encoding detection can be wrong (for example Greek or Turkish
   legacy code pages); such records always carry a detection warning.
 - No OCR: scanned PDFs are quarantined as having no extractable text.
-- Normalization is invoked explicitly; orchestration and automatic triggering
-  after ingestion arrive with Dagster in M6.
+- The Dagster document sensor normalizes new versions automatically after
+  ingestion (M6, [orchestration.md](orchestration.md)); without Dagster,
+  normalization runs through `ragforge build`, `backfill`, or `reprocess`.

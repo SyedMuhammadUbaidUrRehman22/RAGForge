@@ -226,14 +226,6 @@ class ChunkEmbedding(Contract):
     vector_sha256: Sha256
 
 
-class PipelineRun(Contract):
-    run_id: UUID
-    correlation_id: UUID
-    status: RecordStatus
-    started_at: datetime
-    finished_at: datetime | None = None
-
-
 class StageAttempt(Contract):
     attempt_id: UUID
     run_id: UUID
@@ -242,6 +234,41 @@ class StageAttempt(Contract):
     status: RecordStatus
     started_at: datetime
     finished_at: datetime | None = None
+    outcome: str | None = None
+    duration_seconds: float | None = None
+    byte_count: int | None = None
+    error_type: str | None = None
+    error_message: str | None = None
+
+
+class PipelineRun(Contract):
+    """One stage run for one input. Runs recorded before migration 0007 have no subject."""
+
+    run_id: UUID
+    correlation_id: UUID
+    status: RecordStatus
+    started_at: datetime
+    finished_at: datetime | None = None
+    stage: str | None = None
+    document_id: UUID | None = None
+    input_type: str | None = None
+    input_id: str | None = None
+    attempts: list[StageAttempt] = Field(default_factory=list)
+
+
+class PipelineFailure(Contract):
+    """An input whose latest run of a stage failed, with its failure history."""
+
+    stage: str
+    input_type: str
+    input_id: str
+    document_id: UUID | None = None
+    latest_run_id: UUID
+    latest_status: RecordStatus
+    run_count: int = Field(gt=0)
+    attempt_count: int = Field(gt=0, description="Failed attempts over every run of the input")
+    first_failed_at: datetime
+    last_failed_at: datetime
     error_type: str | None = None
     error_message: str | None = None
 

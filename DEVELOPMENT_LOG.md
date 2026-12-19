@@ -433,3 +433,110 @@ Known limitations:
 - Cross-encoders and real embedding models are unverified against real weights.
 - Postings, like vectors, are never garbage-collected.
 - `ragforge build` is sequential until M6 orchestration.
+
+## 2026-12-19 - M6 Dagster orchestration and recovery
+
+Implemented:
+
+- metadata-only `checkpoint(...)` methods on every stage service, and
+  `DocumentPipeline`, which runs a document's stages in dependency order from
+  checkpoints, so a resume or backfill records no runs for finished stages and
+  reads no objects; a quarantine blocks only the stages that depend on it
+- migration `0007`: a subject on every run (`stage`, `input_type`, `input_id`,
+  `document_id`, with stage backfilled from attempts) and `reconciliation_reports`
+- `RunHistory`: runs with attempts, and open failures with run and attempt
+  counts, first and last failure times, and the latest error
+- `Reconciler`: `runs`, `objects`, `lexical`, and `vectors` checks with
+  idempotent repairs, recorded as `reconciliation` runs with a stored report
+- Dagster definitions (`orchestration` extra, Dagster 1.13.21):
+  - six document assets on a dynamic `documents` partition set, plus a
+    `retrieval_evaluation` asset
+  - a sensor on the `documents.updated_at` change feed
+  - a daily-partitioned backfill job, and reconciliation and ingestion jobs
+  - daily, nightly-repair, and weekly-evaluation schedules, all stopped by default
+  - `RetryPolicy` from settings on every asset and op
+- `ragforge build` rebuilt on the pipeline; new `status`, `backfill`,
+  `reconcile`, `runs`, and `failures` commands
+- eight API endpoints, among them `GET /pipeline/runs/{id}` and
+  `GET /pipeline/failures`, and two metrics
+- ADR-013 and `docs/orchestration.md`
+
+Deferred items closed:
+
+| Deferred from | Item | Now |
+| --- | --- | --- |
+| M1 | crash-abandoned `running` runs | the `runs` check marks them `AbandonedRun` |
+| M2 | normalization triggered after ingestion | the sensor requests a run for every new version |
+| M4 | Qdrant points of deleted documents and old versions | `stale_points` repair deletes them |
+| M5 | sequential `ragforge build` | runs the checkpointed pipeline |
+
+Decisions:
+
+- Domain code stays Dagster-free (ADR-005). Dagster is one adapter over
+  `DocumentPipeline`, alongside the CLI and API, so checkpoints and failure
+  history do not depend on the Dagster instance's storage.
+- Failures are derived from `pipeline_runs` (latest run per stage and input),
+  not kept in a separate table that could drift from the runs.
+- Transient errors are retried inside the stage, then by Dagster. Permanent
+  errors raise a `Failure` with retries disabled.
+- Reconciliation only reports unless asked to repair. Orphan objects and
+  unknown collections are never deleted.
+- The sensor cursor keeps a lookback overlap plus the change keys it has seen,
+  so a change committed late inside the overlap is not missed or handled twice.
+- Purging stale points also forgets their lineage edge, so a version made
+  current again is re-indexed rather than reported as done.
+
+Verified locally on 2026-12-19:
+
+- Ruff format and check passed, and strict mypy passed on 56 source files.
+- `dagster definitions validate` passed for `ragforge.orchestration.definitions`.
+- 144 unit tests and 68 integration tests passed. The last full integration run
+  took 96 s, and a PostgreSQL monitor sampling every 3 s saw no query waiting
+  longer than 3 s. Two earlier full runs were slower: one had one setup error in
+  `test_retrieval.py`, whose detail was not captured, and one stalled 132 s in a
+  fixture setup. Neither recurred in the full run or in three more runs of the
+  retrieval and orchestration files, so the cause is unconfirmed.
+- The backing services were PostgreSQL 17.11 and Qdrant 1.15.4. Unlike M4 and
+  M5, the object store was MinIO itself: `cgr.dev/chainguard/minio`
+  RELEASE.2026-11-23T00-10-37Z, pinned by digest.
+- The M6 integration tests cover:
+  - a stage failing twice, then resuming without calling earlier stages or
+    reading objects, and the failure resolved but still listed with history
+  - Dagster assets: retries in-process, run IDs as correlation IDs, a resume
+    that creates only the failed stage's run, and a deleted document skipped
+  - document and date backfills through the API, CLI, and Dagster, repeated
+    without new runs; the sensor requesting each change once
+  - deliberately introduced drift: deleted, altered, unexpected, unknown, and
+    stale points; missing Silver and Bronze objects; missing postings; and an
+    abandoned run. Every finding was detected and repaired except the Bronze
+    object with no source, the next pass was clean, and retrieval still worked.
+  - a dropped collection rebuilt, and an old version's points purged
+  - migration `0007` backfill, downgrade, reapply, and refusal while subjects exist
+- An end-to-end smoke on a separate database (`ragforge_m6_smoke`, since
+  dropped) ran `ragforge build README.md docs`:
+  - The first build created all six stages for 20 files. A repeat created
+    nothing.
+  - `backfill --all` returned 100 `unchanged` stage reports and recorded no runs.
+  - With the Qdrant collection dropped and one Silver object deleted,
+    `reconcile` reported 21 findings (20 `missing_collection`, one per embedding
+    set, and 1 `missing_object`) and exited 1.
+  - `reconcile --repair` repaired all 21, the next pass found none, and vector
+    retrieval worked against the rebuilt collection.
+- One existing unit test compared a dataset path with a raw path where the code
+  uses the canonical one. On Windows, case normalization made them differ. The
+  test now uses `canonical_file`, which is what the code uses.
+
+Remote CI has not yet run these changes.
+
+Known limitations:
+
+- Reconciliation compares object sizes, not digests, and vector payload digests,
+  not vectors. It reads every point ID per pass, which suits thousands of
+  chunks, not millions.
+- The pipeline and backfills use default configurations. Other chunking
+  configurations and models are still run per stage.
+- The date backfill selects by current version creation time.
+- The Dagster deployment is local (`dagster dev`). A production instance needs
+  its own `DAGSTER_HOME`, run storage, and daemon.
+- Orphan objects and unknown collections are reported, never deleted.
+- Lexical postings are still never garbage-collected.

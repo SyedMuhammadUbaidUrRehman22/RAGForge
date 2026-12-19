@@ -232,4 +232,5 @@ retrieval comparison needs the M5 evaluation harness.
   Indic scripts) count as separate tokens, which overcounts and only makes chunks
   smaller.
 - A chunk set is built in memory; documents are bounded by the ingestion size limit.
-- Chunking is invoked explicitly per Silver artifact; orchestration arrives in M6.
+- Orchestration (M6, [orchestration.md](orchestration.md)) runs only the default
+  configuration; other configurations are chunked explicitly per Silver artifact.

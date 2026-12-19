@@ -49,8 +49,15 @@ from ragforge.observability import record_embeddings, record_quarantine
 from ragforge.processing.chunking import chunks_digest
 from ragforge.processing.chunking.service import CHUNK_COLUMNS
 from ragforge.processing.normalization import Rejection
-from ragforge.processing.stage import Outcome, run_stage, succeed
+from ragforge.processing.stage import (
+    Checkpoint,
+    Outcome,
+    checkpoint_state,
+    run_stage,
+    succeed,
+)
 from ragforge.processing.validation import RuleSet
+from ragforge.storage.runs import RunSubject
 
 STAGE = "embedding"
 MAX_PAGE = 1000
@@ -177,6 +184,7 @@ class EmbeddingService:
             backoff_seconds=self.settings.retry_backoff_seconds,
             sleep=self.sleep,
             correlation_id=correlation_id,
+            subject=RunSubject("chunk_set", str(source.chunk_set_id), source.document_id),
             context={
                 "document_id": str(source.document_id),
                 "version_id": str(source.version_id),
@@ -202,6 +210,22 @@ class EmbeddingService:
             vector_count=None if record is None else record.vector_count,
             new_vector_count=None if record is None else record.new_vector_count,
             attempts=execution.attempts,
+        )
+
+    def checkpoint(self, chunk_set: UUID, model: str | None = None) -> Checkpoint:
+        """Whether a chunk set already has its embedding set (or quarantine) under a model.
+
+        Reads metadata only; raises like `embed` for invalid requests.
+        """
+
+        plan = self._plan(chunk_set, model)
+        state = checkpoint_state(self._prior_outcome(plan))
+        return Checkpoint(
+            STAGE,
+            chunk_set,
+            plan.embedding_set_id,
+            plan.quarantine_id if state == "quarantined" else None,
+            state,
         )
 
     def _plan(self, chunk_set: UUID, selector: str | None) -> _Plan:

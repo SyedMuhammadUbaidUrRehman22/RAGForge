@@ -50,4 +50,4 @@ PostgreSQL cost about 1.5 KiB per distinct text at 384 dimensions and are not
 garbage-collected; analytical copies move to Iceberg in M9. If two writers
 race to insert the same new vector, the first one stored wins, and set digests
 always describe the stored vector. Deleted documents' points remain in Qdrant
-until reconciliation in M6.
+until reconciliation removes them (M6, ADR-013).

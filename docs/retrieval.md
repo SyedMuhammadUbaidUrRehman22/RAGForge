@@ -19,8 +19,10 @@ uv run ragforge evaluate-retrieval set.jsonl --configuration bm25 --configuratio
 
 `ragforge build` runs ingest, normalize, chunk, lexical index, embed, and index for
 each file (directories are expanded as in `benchmark-chunking`), one file at a
-time. It prints the outcome of every stage. Every stage is idempotent, so a rerun
-on an unchanged corpus does no new work. M6 replaces it with orchestrated jobs.
+time. It prints the outcome of every stage. Since M6 it runs the checkpointed
+`DocumentPipeline`, so a rerun on an unchanged corpus records no stage runs after
+ingestion; Dagster runs the same pipeline per document partition
+([orchestration.md](orchestration.md)).
 
 | Endpoint | Purpose |
 | --- | --- |
@@ -48,8 +50,8 @@ A query searches one chunk set per active document: the chunk set of the
 document's current version under the selected chunking configuration. If several
 Silver artifacts of that version were chunked with it, the most recent wins.
 Deleted documents and old versions are excluded, even though their Qdrant points
-remain until M6 reconciliation, because vector search filters on the corpus's
-chunk set IDs.
+remain until reconciliation purges them, because vector search filters on the
+corpus's chunk set IDs.
 
 BM25 searches the chunk sets that have a lexical index. Vector search covers the
 chunk sets with an embedding set for the model, through the model's Qdrant
@@ -183,8 +185,9 @@ What the results show:
   fine for thousands of chunks; large corpora need a dedicated engine
   (OpenSearch is in the blueprint) or SQL-side scoring.
 - The vector filter lists every chunk set ID in the corpus, which grows with the
-  number of documents. Filtering by a per-version "current" payload flag, kept up
-  to date by M6 reconciliation, would scale better.
+  number of documents. Filtering by a per-version "current" payload flag would
+  scale better; reconciliation (M6) now purges stale points, which would keep
+  such a flag honest.
 - There is no stemming, no stop words, and no language-specific analyzer;
   `terms@2` would be a new analyzer version with parallel postings.
 - Cross-encoder rerankers and real embedding models are unverified against real

@@ -42,9 +42,16 @@ from ragforge.processing.chunking.chunkers import (
 from ragforge.processing.chunking.tokenizers import DEFAULT_TOKENIZER, Tokenizer
 from ragforge.processing.chunking.validation import DEFAULT_CHUNK_RULES
 from ragforge.processing.normalization import Rejection
-from ragforge.processing.stage import Outcome, run_stage, succeed
+from ragforge.processing.stage import (
+    Checkpoint,
+    Outcome,
+    checkpoint_state,
+    run_stage,
+    succeed,
+)
 from ragforge.processing.validation import RuleSet
 from ragforge.storage.objects import make_client, read_verified
+from ragforge.storage.runs import RunSubject
 
 STAGE = "chunking"
 MAX_PAGE = 1000
@@ -166,6 +173,7 @@ class ChunkingService:
             backoff_seconds=self.settings.retry_backoff_seconds,
             sleep=self.sleep,
             correlation_id=correlation_id,
+            subject=RunSubject("normalization", str(source.normalization_id), source.document_id),
             context={
                 "document_id": str(source.document_id),
                 "version_id": str(source.version_id),
@@ -189,6 +197,26 @@ class ChunkingService:
             quarantine_id=plan.quarantine_id if quarantined else None,
             chunk_count=None if quarantined else self.chunk_set(plan.chunk_set_id).chunk_count,
             attempts=execution.attempts,
+        )
+
+    def checkpoint(
+        self,
+        normalization: UUID,
+        chunker: str | None = None,
+        chunk_size: int | None = None,
+        overlap: int | None = None,
+    ) -> Checkpoint:
+        """Whether a Silver artifact already has its chunk set (or quarantine) under a
+        configuration. Reads metadata only; raises like `chunk` for invalid requests."""
+
+        plan = self._plan(normalization, chunker, chunk_size, overlap)
+        state = checkpoint_state(self._prior_outcome(plan))
+        return Checkpoint(
+            STAGE,
+            normalization,
+            plan.chunk_set_id,
+            plan.quarantine_id if state == "quarantined" else None,
+            state,
         )
 
     def _plan(

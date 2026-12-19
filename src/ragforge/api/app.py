@@ -25,7 +25,10 @@ from ragforge.domain.contracts import (
     EmbeddingSetRecord,
     NormalizationRecord,
     NormalizedDocument,
+    PipelineFailure,
+    PipelineRun,
     QuarantineRecord,
+    RecordStatus,
     RetrievalRun,
 )
 from ragforge.domain.errors import ArtifactIntegrityError, ConflictError, NotFoundError
@@ -36,6 +39,16 @@ from ragforge.embeddings.service import EmbeddingResult, EmbeddingService
 from ragforge.evaluation.retrieval import RetrievalEvaluator
 from ragforge.ingestion.service import IngestionResult, IngestionService, upload_uri
 from ragforge.observability import configure_logging, metrics_response
+from ragforge.orchestration.history import MAX_LIMIT, RunHistory
+from ragforge.orchestration.pipeline import (
+    STAGES,
+    DocumentPipeline,
+    DocumentStatus,
+    Services,
+    Stage,
+    StageReport,
+)
+from ragforge.orchestration.reconciliation import CHECKS, Check, Reconciler, ReconciliationReport
 from ragforge.processing.chunking import MAX_CHUNK_SIZE, MIN_CHUNK_SIZE, ChunkerInfo
 from ragforge.processing.chunking.service import MAX_PAGE, ChunkingResult, ChunkingService
 from ragforge.processing.parsers import ParserInfo
@@ -91,6 +104,26 @@ class IndexRequest(BaseModel):
     )
 
 
+class PipelineRequest(BaseModel):
+    stages: list[Stage] | None = Field(
+        default=None, description="Stages to run in dependency order; defaults to every stage"
+    )
+    model: str | None = Field(
+        default=None,
+        max_length=64,
+        pattern=VERSION_SELECTOR,
+        description="Embedding model selector; defaults to the configured model",
+    )
+
+
+class ReconcileRequest(BaseModel):
+    repair: bool = Field(default=False, description="Repair what is found; default reports only")
+    checks: list[Check] | None = Field(default=None, description="Defaults to every check")
+    abandoned_after_seconds: int | None = Field(
+        default=None, ge=0, description="Defaults to RAGFORGE_ABANDONED_RUN_SECONDS"
+    )
+
+
 def create_app(
     service: IngestionService | None = None,
     normalization: NormalizationService | None = None,
@@ -121,6 +154,16 @@ def create_app(
         app.state.retrieval = retrieval or RetrievalService(
             ingestion.engine, app.state.indexing.client, ingestion.settings
         )
+        app.state.services = Services(
+            ingestion,
+            app.state.normalization,
+            app.state.chunking,
+            app.state.embedding,
+            app.state.indexing,
+            app.state.lexical,
+        )
+        app.state.history = RunHistory(ingestion.engine)
+        app.state.reconciler = Reconciler(app.state.services, ingestion.settings)
         try:
             yield
         finally:
@@ -189,6 +232,17 @@ def create_app(
     def retrieval_of(request: Request) -> RetrievalService:
         retriever: RetrievalService = request.app.state.retrieval
         return retriever
+
+    def pipeline_of(request: Request, model: str | None = None) -> DocumentPipeline:
+        return DocumentPipeline(request.app.state.services, model)
+
+    def history_of(request: Request) -> RunHistory:
+        history: RunHistory = request.app.state.history
+        return history
+
+    def reconciler_of(request: Request) -> Reconciler:
+        reconciler: Reconciler = request.app.state.reconciler
+        return reconciler
 
     @app.post("/documents", response_model=IngestionResult)
     def ingest_document(
@@ -358,6 +412,86 @@ def create_app(
     @app.get("/evaluation-runs")
     def evaluation_runs(request: Request) -> list[dict[str, Any]]:
         return RetrievalEvaluator(retrieval_of(request)).runs()
+
+    @app.get("/documents/{document_id}/pipeline", response_model=DocumentStatus)
+    def pipeline_status(
+        request: Request, document_id: UUID, model: str | None = None
+    ) -> DocumentStatus:
+        """Each stage's checkpoint for the current version; reads metadata only."""
+
+        return pipeline_of(request, model).status(document_id)
+
+    @app.post("/documents/{document_id}/pipeline", response_model=list[StageReport])
+    def run_pipeline(
+        request: Request,
+        document_id: UUID,
+        body: Annotated[PipelineRequest | None, Body()] = None,
+        x_correlation_id: Annotated[UUID | None, Header()] = None,
+    ) -> list[StageReport]:
+        """Run or resume a document's stages; finished stages are skipped without a run."""
+
+        body = body or PipelineRequest()
+        return pipeline_of(request, body.model).run(
+            document_id, body.stages or STAGES, x_correlation_id
+        )
+
+    @app.get("/pipeline/runs/{run_id}", response_model=PipelineRun)
+    def pipeline_run(request: Request, run_id: UUID) -> PipelineRun:
+        return history_of(request).run(run_id)
+
+    @app.get("/pipeline/runs", response_model=list[PipelineRun])
+    def pipeline_runs(
+        request: Request,
+        correlation_id: UUID | None = None,
+        document_id: UUID | None = None,
+        stage: Annotated[str | None, Query(max_length=64, pattern=r"^[a-z_]+$")] = None,
+        status: RecordStatus | None = None,
+        limit: Annotated[int, Query(ge=1, le=MAX_LIMIT)] = 50,
+    ) -> list[PipelineRun]:
+        return history_of(request).runs(
+            correlation_id=correlation_id,
+            document_id=document_id,
+            stage=stage,
+            status=status.value if status else None,
+            limit=limit,
+        )
+
+    @app.get("/pipeline/failures", response_model=list[PipelineFailure])
+    def pipeline_failures(
+        request: Request,
+        stage: Annotated[str | None, Query(max_length=64, pattern=r"^[a-z_]+$")] = None,
+        include_resolved: bool = False,
+        limit: Annotated[int, Query(ge=1, le=MAX_LIMIT)] = 100,
+    ) -> list[PipelineFailure]:
+        """Inputs whose latest run failed, with attempt counts and failure times."""
+
+        return history_of(request).failures(
+            stage=stage, include_resolved=include_resolved, limit=limit
+        )
+
+    @app.post("/reconciliation", response_model=ReconciliationReport)
+    def reconcile(
+        request: Request,
+        body: Annotated[ReconcileRequest | None, Body()] = None,
+        x_correlation_id: Annotated[UUID | None, Header()] = None,
+    ) -> ReconciliationReport:
+        body = body or ReconcileRequest()
+        return reconciler_of(request).reconcile(
+            repair=body.repair,
+            checks=body.checks or CHECKS,
+            abandoned_after_seconds=body.abandoned_after_seconds,
+            correlation_id=x_correlation_id,
+        )
+
+    @app.get("/reconciliation/reports", response_model=list[ReconciliationReport])
+    def reconciliation_reports(
+        request: Request, limit: Annotated[int, Query(ge=1, le=MAX_LIMIT)] = 20
+    ) -> list[ReconciliationReport]:
+        return reconciler_of(request).reports(limit)
+
+    @app.get("/reconciliation/reports/{run_id}", response_model=ReconciliationReport)
+    def reconciliation_report(request: Request, run_id: UUID) -> ReconciliationReport:
+        return reconciler_of(request).report(run_id)
 
     @app.get("/health")
     def health(request: Request) -> dict[str, str]:

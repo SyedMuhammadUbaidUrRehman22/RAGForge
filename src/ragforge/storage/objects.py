@@ -76,6 +76,42 @@ def put_immutable(
     return True
 
 
+def object_matches(client: Minio, uri: str, size: int | None, sha256: str) -> bool:
+    """Whether an object exists with its recorded size and fingerprint metadata (no read)."""
+
+    bucket, key = split_uri(uri)
+    try:
+        existing = client.stat_object(bucket, key)
+    except S3Error as error:
+        if error.code in MISSING_OBJECT_CODES:
+            return False
+        raise
+    return (size is None or existing.size == size) and (existing.metadata or {}).get(
+        "x-amz-meta-sha256"
+    ) == sha256
+
+
+def restore_object(
+    client: Minio, uri: str, stream: BinaryIO, size: int, sha256: str, content_type: str
+) -> bool:
+    """Put back an object whose content the caller has verified against its record.
+
+    A matching object is kept (returns False); a missing or damaged one is
+    replaced. This is the only path that overwrites a key, and only reconciliation
+    takes it, after proving the replacement bytes are the recorded ones.
+    """
+
+    if object_matches(client, uri, size, sha256):
+        return False
+    bucket, key = split_uri(uri)
+    ensure_bucket(client, bucket)
+    client.remove_object(bucket, key)
+    client.put_object(
+        bucket, key, stream, size, content_type=content_type, metadata={"sha256": sha256}
+    )
+    return True
+
+
 def read_verified(client: Minio, uri: str, sha256: str, size: int | None) -> bytes:
     """Read a whole object and prove it still matches its recorded size and digest.
 

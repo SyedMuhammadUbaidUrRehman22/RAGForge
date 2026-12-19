@@ -23,6 +23,7 @@ from urllib3.exceptions import HTTPError
 from ragforge.domain.errors import ArtifactIntegrityError, ConflictError
 from ragforge.observability import record_retry, record_stage
 from ragforge.storage import runs
+from ragforge.storage.runs import RunSubject
 
 Outcome = Literal["created", "unchanged", "quarantined"]
 AttemptFunction = Callable[[UUID, UUID, float], Outcome]
@@ -41,6 +42,31 @@ class StageRun:
     correlation_id: UUID
     outcome: Outcome
     attempts: int
+
+
+CheckpointState = Literal["done", "quarantined", "pending"]
+
+
+@dataclass(frozen=True)
+class Checkpoint:
+    """Whether a stage's deterministic output for one input already exists.
+
+    Derived from authoritative metadata only: computing it never reads objects,
+    vectors, or chunk text, so a resumed pipeline can skip finished stages cheaply.
+    `output_id` is the identity the stage writes (or wrote) under its configuration.
+    """
+
+    stage: str
+    input_id: UUID
+    output_id: UUID
+    quarantine_id: UUID | None
+    state: CheckpointState
+
+
+def checkpoint_state(prior: Outcome | None) -> CheckpointState:
+    if prior is None:
+        return "pending"
+    return "quarantined" if prior == "quarantined" else "done"
 
 
 def is_transient(error: BaseException) -> bool:
@@ -72,6 +98,7 @@ def run_stage(
     backoff_seconds: float,
     sleep: Callable[[float], None],
     correlation_id: UUID | None,
+    subject: RunSubject,
     context: Mapping[str, str],
 ) -> StageRun:
     """Record a run and execute attempts until one succeeds or retries are exhausted.
@@ -82,7 +109,7 @@ def run_stage(
     run, correlation = uuid4(), correlation_id or uuid4()
     started = perf_counter()
     with engine.begin() as connection:
-        runs.start_run(connection, run, correlation)
+        runs.start_run(connection, run, correlation, stage, subject)
     with bound_contextvars(run_id=str(run), correlation_id=str(correlation), **context):
         number = 0
         while True:

@@ -1,6 +1,7 @@
 """Typed application configuration."""
 
 from functools import lru_cache
+from pathlib import Path
 from typing import Literal
 
 from pydantic import BaseModel, Field, SecretStr
@@ -69,6 +70,23 @@ class Settings(BaseSettings):
     qdrant_url: str = "http://localhost:6333"
     qdrant_collection_prefix: str = Field(default="ragforge", pattern=r"^[a-z][a-z0-9_-]{0,31}$")
     qdrant_timeout_seconds: int = Field(default=10, gt=0)
+    reconciliation_max_attempts: int = Field(default=3, ge=1, le=10)
+    abandoned_run_seconds: int = Field(
+        default=6 * 3600, ge=60, description="A run still 'running' after this long is abandoned"
+    )
+    orchestration_max_retries: int = Field(
+        default=2, ge=0, le=10, description="Dagster step retries after a stage's own attempts"
+    )
+    orchestration_retry_delay_seconds: float = Field(default=30.0, ge=0)
+    sensor_lookback_seconds: int = Field(
+        default=300, ge=0, description="Overlap of the document sensor's updated_at watermark"
+    )
+    evaluation_dataset: Path | None = Field(
+        default=None, description="Retrieval dataset the scheduled evaluation asset runs"
+    )
+    evaluation_root: Path | None = Field(
+        default=None, description="Directory the evaluation dataset's paths are relative to"
+    )
     log_level: Literal["DEBUG", "INFO", "WARNING", "ERROR", "CRITICAL"] = "INFO"
 
 

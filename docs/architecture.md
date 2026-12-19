@@ -16,16 +16,22 @@ flowchart LR
 
 ```mermaid
 flowchart LR
-    CLI[CLI and local API] --> Pipeline[Typed synchronous pipeline]
+    Dagster[Dagster assets, sensor, schedules] --> Pipeline[Checkpointed document pipeline]
+    CLI[CLI and local API] --> Pipeline
     Pipeline --> PG[(PostgreSQL control plane)]
     Pipeline --> Object[(MinIO immutable artifacts)]
     Pipeline --> Vector[(Qdrant rebuildable index)]
     Pipeline --> Telemetry[Structured logs and Prometheus metrics]
+    Reconciler[Reconciliation] --> PG
+    Reconciler --> Object
+    Reconciler --> Vector
 ```
 
 PostgreSQL owns lifecycle and lineage metadata. MinIO owns immutable bytes and
 derived artifacts. Qdrant is an index that can be rebuilt from authoritative
-state. Pipeline calls stay synchronous; orchestration and events come later.
+state. Stage calls stay synchronous. Dagster (M6) is an adapter over the same
+Dagster-free pipeline the CLI and API call, and reconciliation repairs derived
+state from authoritative state (ADR-013). Events come later.
 
 ## Implemented stages
 
@@ -67,3 +73,19 @@ is the current version of every active document. BM25 scores content-addressed
 postings, and vector search filters Qdrant on the corpus's chunk sets. Every
 query is recorded with its configuration fingerprint and corpus digest (ADR-012,
 [retrieval.md](retrieval.md)).
+
+## Orchestration and recovery
+
+`DocumentPipeline` runs a document's stages in dependency order: ingestion,
+normalization, chunking, then lexical indexing and embedding side by side, then
+indexing. Before each stage it reads a metadata-only checkpoint and calls the
+stage only when the work is pending, so a resume or backfill does no repeated work
+and records no runs for finished stages. A quarantine blocks only the stages that
+depend on it.
+
+Dagster partitions the document assets by document ID, follows the
+`documents.updated_at` change feed with a sensor, and backfills by UTC day. Every
+stage run records its subject (stage, input, document) in `pipeline_runs`, which
+is the failure history the API serves. Reconciliation compares PostgreSQL with
+MinIO, the lexical index, and Qdrant, and repairs drift by rebuilding derived
+state. See [orchestration.md](orchestration.md).

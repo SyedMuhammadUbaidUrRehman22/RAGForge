@@ -15,7 +15,8 @@ The executable version-one contracts live in `ragforge.domain.contracts`.
 | `EmbeddingModelRecord` | Registry entry for one embedding model configuration: provider, weights revision, dimension, distance, input limit, canonical JSON |
 | `EmbeddingSetRecord` | Vectors of one chunk set under one embedding configuration: counts, new vectors, digest, producing run |
 | `ChunkEmbedding` | One chunk's float32 vector and its SHA-256 |
-| `PipelineRun`, `StageAttempt` | Run identity, status, timing, and durable failure details |
+| `PipelineRun`, `StageAttempt` | Run identity, subject (stage, input, document), status, timing, outcome, and durable failure details |
+| `PipelineFailure` | An input whose latest run of a stage failed, with run and attempt counts, first and last failure times, and the latest error |
 | `QuarantineRecord`, `Violation` | Rejected input with stage, run, fingerprint, reason, and failed rules |
 | `LineageEdge` | Explicit provenance between records |
 | `RetrievalQuery`, `RetrievalHit`, `RetrievalRun` | Stable retrieval request/result lineage |
@@ -81,3 +82,28 @@ query is not a pipeline run, and adds `correlation_id`, the configuration
 `fingerprint`, `corpus_sha256`, `chunk_set_count`, and `duration_seconds`.
 `EvaluationExample.example_id` is a dataset-scoped string, not a UUID, and
 `relevant_evidence` lists passages that mark relevant chunks (ADR-012).
+
+## Version-one changes in M6
+
+`PipelineRun` adds its subject: `stage`, `document_id`, `input_type` (`source`,
+`version`, `normalization`, `chunk_set`, `embedding_set`, or `corpus`), and
+`input_id`, all optional because runs recorded before migration `0007` have no
+subject. It also carries its `attempts`. `StageAttempt` exposes the existing
+`outcome`, `duration_seconds`, and `byte_count` columns. `PipelineFailure` is new.
+
+Orchestration models live with their modules rather than in the domain contracts,
+because they describe operations rather than data: `StageReport`, `DocumentStatus`,
+and `StageCheckpoint` in `ragforge.orchestration.pipeline`, and `Finding` and
+`ReconciliationReport` in `ragforge.orchestration.reconciliation`. A
+`reconciliation_reports` row stores each report's findings as JSON.
+
+Run subjects for each stage:
+
+| Stage | `input_type` | `input_id` |
+| --- | --- | --- |
+| ingestion | `source` | canonical source URI |
+| normalization | `version` | `version_id` |
+| chunking | `normalization` | `normalization_id` |
+| lexical_indexing, embedding | `chunk_set` | `chunk_set_id` |
+| indexing | `embedding_set` | `embedding_set_id` |
+| reconciliation | `corpus` | the checks run, comma-separated |

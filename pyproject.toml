@@ -81,6 +81,9 @@ dev = [
 [project.scripts]
 ragforge = "ragforge.cli:app"
 
+[tool.dagster]
+module_name = "ragforge.orchestration.definitions"
+
 [tool.hatch.build.targets.wheel]
 packages = ["src/ragforge"]
 

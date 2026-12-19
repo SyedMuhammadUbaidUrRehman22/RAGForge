@@ -28,6 +28,18 @@ POINTS_INDEXED = Counter(
     "ragforge_vector_points_indexed_total", "Points written to the vector index", ("model",)
 )
 
+RECONCILIATION_FINDINGS = Counter(
+    "ragforge_reconciliation_findings_total", "Divergences reconciliation found", ("kind",)
+)
+RECONCILIATION_REPAIRS = Counter(
+    "ragforge_reconciliation_repairs_total",
+    "Repairs reconciliation attempted, by outcome",
+    ("kind", "result"),
+)
+ABANDONED_RUNS = Counter(
+    "ragforge_abandoned_runs_total", "Runs reconciliation marked failed as abandoned", ("stage",)
+)
+
 RETRIEVALS = Counter(
     "ragforge_retrieval_requests_total", "Retrieval queries", ("method", "reranked")
 )
@@ -89,6 +101,18 @@ def record_embeddings(model: str, generated: int, reused: int) -> None:
 
 def record_points(model: str, count: int) -> None:
     POINTS_INDEXED.labels(model=model).inc(count)
+
+
+def record_finding(kind: str) -> None:
+    RECONCILIATION_FINDINGS.labels(kind=kind).inc()
+
+
+def record_repair(kind: str, repaired: bool) -> None:
+    RECONCILIATION_REPAIRS.labels(kind=kind, result="repaired" if repaired else "failed").inc()
+
+
+def record_abandoned(stage: str) -> None:
+    ABANDONED_RUNS.labels(stage=stage).inc()
 
 
 def record_retrieval(method: str, reranked: bool, duration_seconds: float) -> None:

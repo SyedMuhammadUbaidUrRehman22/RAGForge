@@ -26,7 +26,6 @@ from ragforge.processing.service import NormalizationService
 from ragforge.retrieval.lexical import LexicalIndexService
 from ragforge.retrieval.rerankers import default_registry as default_rerankers
 from ragforge.retrieval.service import RetrievalRequest, RetrievalService
-from ragforge.storage.qdrant import make_client as qdrant_client
 
 app = typer.Typer(help="RAGForge data infrastructure commands.")
 
@@ -220,27 +219,199 @@ def build(
 
     settings = get_settings()
     configure_logging(settings.log_level)
-    ingestion = IngestionService.from_settings(settings)
-    engine, objects = ingestion.engine, ingestion.objects
-    indexing = IndexingService(engine, qdrant_client(settings), settings)
-    services = Services(
-        ingestion,
-        NormalizationService(engine, objects, settings),
-        ChunkingService(engine, objects, settings),
-        EmbeddingService(engine, settings),
-        indexing,
-        LexicalIndexService(engine, settings),
-    )
+    services = Services.from_settings(settings)
     try:
         builds = build_files(services, corpus_files(paths), model)
     except (NotFoundError, ConflictError, ValueError) as error:
         typer.echo(f"error: {error}", err=True)
         raise typer.Exit(2) from error
     finally:
-        indexing.client.close()
-        engine.dispose()
+        services.close()
     for result in builds:
         typer.echo(result.model_dump_json())
+
+
+@app.command()
+def status(document_id: UUID, model: str | None = None) -> None:
+    """Print each stage's checkpoint for a document's current version."""
+    from ragforge.orchestration.pipeline import DocumentPipeline, Services
+
+    settings = get_settings()
+    configure_logging(settings.log_level)
+    services = Services.from_settings(settings)
+    try:
+        typer.echo(DocumentPipeline(services, model).status(document_id).model_dump_json())
+    except (NotFoundError, ConflictError, ValueError) as error:
+        typer.echo(f"error: {error}", err=True)
+        raise typer.Exit(2) from error
+    finally:
+        services.close()
+
+
+@app.command()
+def backfill(
+    document_ids: Annotated[list[UUID] | None, typer.Argument()] = None,
+    day: Annotated[
+        str | None, typer.Option("--date", help="UTC day (YYYY-MM-DD) of first ingestion")
+    ] = None,
+    every: Annotated[bool, typer.Option("--all", help="Every active document")] = False,
+    stage: Annotated[
+        list[str] | None, typer.Option(help="Stages to run (repeatable); default all but ingestion")
+    ] = None,
+    refresh_sources: Annotated[
+        bool, typer.Option(help="Re-read filesystem sources before processing")
+    ] = False,
+    model: str | None = None,
+    correlation_id: UUID | None = None,
+) -> None:
+    """Run or resume stages for documents, a day's documents, or every document.
+
+    Finished stages are skipped from checkpoints, so a backfill is safe to repeat
+    and to run alongside Dagster. Prints one JSON line per stage that ran; exits 1
+    when any document failed, after processing the rest.
+    """
+    from datetime import UTC, date, datetime, timedelta
+
+    from ragforge.orchestration.pipeline import STAGES, DocumentPipeline, Services, Stage
+
+    if sum((bool(document_ids), day is not None, every)) != 1:
+        typer.echo("error: give document IDs, --date, or --all", err=True)
+        raise typer.Exit(2)
+    unknown = set(stage or ()) - set(STAGES)
+    if unknown:
+        typer.echo(f"error: unknown stages {', '.join(sorted(unknown))}", err=True)
+        raise typer.Exit(2)
+    if stage:
+        stages: tuple[Stage, ...] = tuple(s for s in STAGES if s in set(stage))
+    else:
+        stages = STAGES if refresh_sources else STAGES[1:]
+    settings = get_settings()
+    configure_logging(settings.log_level)
+    services = Services.from_settings(settings)
+    pipeline = DocumentPipeline(services, model)
+    failed = 0
+    try:
+        if day is not None:
+            try:
+                start = datetime.combine(date.fromisoformat(day), datetime.min.time(), UTC)
+            except ValueError as error:
+                typer.echo(f"error: {error}", err=True)
+                raise typer.Exit(2) from error
+            documents = pipeline.documents_created_between(start, start + timedelta(days=1))
+        elif every:
+            documents = [
+                change.document_id
+                for change in pipeline.changes(None, limit=1_000_000)
+                if change.lifecycle_state == "active"
+            ]
+        else:
+            documents = list(document_ids or [])
+        for document in documents:
+            try:
+                for report in pipeline.run(document, stages, correlation_id):
+                    typer.echo(report.model_dump_json())
+            except Exception as error:
+                failed += 1
+                typer.echo(f"error: document {document}: {type(error).__name__}", err=True)
+    finally:
+        services.close()
+    if failed:
+        typer.echo(f"{failed} of {len(documents)} documents failed", err=True)
+        raise typer.Exit(1)
+
+
+@app.command()
+def reconcile(
+    repair: Annotated[bool, typer.Option(help="Repair what is found; default reports")] = False,
+    check: Annotated[
+        list[str] | None, typer.Option(help="runs, objects, lexical, vectors (repeatable)")
+    ] = None,
+    abandoned_after: Annotated[
+        int | None, typer.Option(min=0, help="Seconds a running run may last")
+    ] = None,
+    correlation_id: UUID | None = None,
+) -> None:
+    """Compare metadata with objects, postings, and vectors; optionally repair drift.
+
+    Prints the report as JSON. Exits 1 when findings remain unrepaired.
+    """
+    from ragforge.orchestration.pipeline import Services
+    from ragforge.orchestration.reconciliation import CHECKS, Check, Reconciler
+
+    unknown = set(check or ()) - set(CHECKS)
+    if unknown:
+        typer.echo(f"error: unknown checks {', '.join(sorted(unknown))}", err=True)
+        raise typer.Exit(2)
+    settings = get_settings()
+    configure_logging(settings.log_level)
+    services = Services.from_settings(settings)
+    try:
+        checks: list[Check] = [c for c in CHECKS if c in set(check or CHECKS)]
+        report = Reconciler(services, settings).reconcile(
+            repair=repair,
+            checks=checks,
+            abandoned_after_seconds=abandoned_after,
+            correlation_id=correlation_id,
+        )
+    finally:
+        services.close()
+    typer.echo(report.model_dump_json())
+    if report.repaired_count < report.finding_count:
+        raise typer.Exit(1)
+
+
+@app.command()
+def runs(
+    document_id: Annotated[UUID | None, typer.Option("--document")] = None,
+    correlation_id: UUID | None = None,
+    stage: str | None = None,
+    run_status: Annotated[str | None, typer.Option("--status")] = None,
+    limit: Annotated[int, typer.Option(min=1, max=500)] = 20,
+) -> None:
+    """Print recent runs with their attempts, one JSON line each, newest first."""
+    from sqlalchemy import create_engine
+
+    from ragforge.orchestration.history import RunHistory
+
+    settings = get_settings()
+    engine = create_engine(settings.database_url, pool_pre_ping=True)
+    try:
+        found = RunHistory(engine).runs(
+            correlation_id=correlation_id,
+            document_id=document_id,
+            stage=stage,
+            status=run_status,
+            limit=limit,
+        )
+    finally:
+        engine.dispose()
+    for run in found:
+        typer.echo(run.model_dump_json())
+
+
+@app.command()
+def failures(
+    stage: str | None = None,
+    include_resolved: Annotated[
+        bool, typer.Option(help="Also list inputs whose latest run succeeded")
+    ] = False,
+    limit: Annotated[int, typer.Option(min=1, max=500)] = 100,
+) -> None:
+    """Print inputs whose latest run failed, with attempt counts, one JSON line each."""
+    from sqlalchemy import create_engine
+
+    from ragforge.orchestration.history import RunHistory
+
+    settings = get_settings()
+    engine = create_engine(settings.database_url, pool_pre_ping=True)
+    try:
+        found = RunHistory(engine).failures(
+            stage=stage, include_resolved=include_resolved, limit=limit
+        )
+    finally:
+        engine.dispose()
+    for failure in found:
+        typer.echo(failure.model_dump_json())
 
 
 @app.command()

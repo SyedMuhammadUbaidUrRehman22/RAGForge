@@ -1,20 +1,45 @@
 """Durable pipeline-run and stage-attempt bookkeeping."""
 
+from dataclasses import dataclass
 from typing import Literal
 from uuid import UUID
 
 from sqlalchemy import Connection, text
 
 RunStatus = Literal["running", "succeeded", "failed"]
+InputType = Literal["source", "version", "normalization", "chunk_set", "embedding_set", "corpus"]
 
 
-def start_run(connection: Connection, run: UUID, correlation: UUID) -> None:
+@dataclass(frozen=True)
+class RunSubject:
+    """What a run worked on: the input it read and, when it has one, its document."""
+
+    input_type: InputType
+    input_id: str
+    document_id: UUID | None = None
+
+
+def start_run(
+    connection: Connection,
+    run: UUID,
+    correlation: UUID,
+    stage: str | None = None,
+    subject: RunSubject | None = None,
+) -> None:
     connection.execute(
         text(
-            "INSERT INTO pipeline_runs (run_id, correlation_id, status) "
-            "VALUES (:run, :correlation, 'running')"
+            "INSERT INTO pipeline_runs (run_id, correlation_id, status, stage, document_id, "
+            "input_type, input_id) VALUES (:run, :correlation, 'running', :stage, :document, "
+            ":input_type, :input_id)"
         ),
-        {"run": run, "correlation": correlation},
+        {
+            "run": run,
+            "correlation": correlation,
+            "stage": stage,
+            "document": subject.document_id if subject else None,
+            "input_type": subject.input_type if subject else None,
+            "input_id": subject.input_id if subject else None,
+        },
     )
 
 

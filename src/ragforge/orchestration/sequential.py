@@ -1,67 +1,40 @@
 """Run every stage for local files, one file at a time, with default configurations.
 
-This is a synchronous convenience for benchmarks and demos; M6 replaces it with
-orchestrated jobs. Every stage is idempotent, so rerunning it on an unchanged
-corpus does no new work. A quarantine stops the file's later stages.
+A synchronous convenience for benchmarks, demos, and `ragforge build`. Each file
+is ingested and then run through `DocumentPipeline`, so an unchanged corpus is
+skipped stage by stage from checkpoints without recording new runs. A quarantine
+stops the file's later stages. Dagster runs the same pipeline per document
+partition (`ragforge.orchestration.definitions`).
 """
 
 from collections.abc import Iterable
-from dataclasses import dataclass
 from pathlib import Path
-from uuid import UUID
 
 from pydantic import BaseModel
 
-from ragforge.embeddings.indexing import IndexingService
-from ragforge.embeddings.service import EmbeddingService
-from ragforge.ingestion.service import IngestionService
-from ragforge.processing.chunking.service import ChunkingService
-from ragforge.processing.service import NormalizationService
-from ragforge.retrieval.lexical import LexicalIndexService
+from ragforge.orchestration.pipeline import STAGES, DocumentPipeline, Services
+
+__all__ = ["FileBuild", "Services", "build_files"]
 
 
 class FileBuild(BaseModel):
     path: str
     document_id: str
     stages: dict[str, str]
-    """Outcome of each stage that ran: created, unchanged, or quarantined."""
-
-
-@dataclass(frozen=True)
-class Services:
-    ingestion: IngestionService
-    normalization: NormalizationService
-    chunking: ChunkingService
-    embedding: EmbeddingService
-    indexing: IndexingService
-    lexical: LexicalIndexService
+    """Outcome of each stage that ran: created, unchanged, quarantined, or skipped."""
 
 
 def build_files(
     services: Services, files: Iterable[Path], model: str | None = None
 ) -> list[FileBuild]:
+    pipeline = DocumentPipeline(services, model)
     builds = []
     for path in files:
-        stages: dict[str, str] = {}
-        document = _build(services, path, model, stages)
-        builds.append(FileBuild(path=str(path), document_id=str(document), stages=stages))
+        ingested = services.ingestion.ingest_file(path)
+        stages: dict[str, str] = {"ingestion": ingested.outcome}
+        for report in pipeline.run(ingested.document_id, STAGES[1:]):
+            stages[report.stage] = report.status
+        builds.append(
+            FileBuild(path=str(path), document_id=str(ingested.document_id), stages=stages)
+        )
     return builds
-
-
-def _build(services: Services, path: Path, model: str | None, stages: dict[str, str]) -> UUID:
-    ingested = services.ingestion.ingest_file(path)
-    stages["ingestion"] = ingested.outcome
-    normalized = services.normalization.normalize(ingested.document_id)
-    stages["normalization"] = normalized.outcome
-    if normalized.normalization_id is None:
-        return ingested.document_id
-    chunked = services.chunking.chunk(normalized.normalization_id)
-    stages["chunking"] = chunked.outcome
-    if chunked.chunk_set_id is None:
-        return ingested.document_id
-    stages["lexical_indexing"] = services.lexical.index(chunked.chunk_set_id).outcome
-    embedded = services.embedding.embed(chunked.chunk_set_id, model)
-    stages["embedding"] = embedded.outcome
-    if embedded.embedding_set_id is not None:
-        stages["indexing"] = services.indexing.index(embedded.embedding_set_id).outcome
-    return ingested.document_id

@@ -13,6 +13,7 @@ from ragforge.config import CrossEncoderSpec, Settings
 from ragforge.domain.identity import configuration_fingerprint, document_id
 from ragforge.evaluation.metrics import ndcg_at_k, precision_at_k, recall_at_k, reciprocal_rank
 from ragforge.evaluation.retrieval import load_dataset
+from ragforge.ingestion.service import canonical_file
 from ragforge.processing.chunking import (
     DEFAULT_CHUNK_RULES,
     DEFAULT_TOKENIZER,
@@ -184,7 +185,9 @@ def test_dataset_lines_resolve_to_filesystem_document_ids(tmp_path: Path) -> Non
     )
     loaded = load_dataset(dataset, tmp_path)
     [example] = loaded.examples
-    assert example.relevant_document_ids == [document_id("filesystem", doc.resolve().as_uri())]
+    assert example.relevant_document_ids == [
+        document_id("filesystem", canonical_file(doc).as_uri())
+    ]
     assert (example.example_id, example.relevant_evidence) == ("q1", ["A"])
     assert len(loaded.sha256) == 64 and loaded.name == "set.jsonl"
 

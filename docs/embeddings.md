@@ -155,11 +155,13 @@ Metrics: `ragforge_stage_runs_total{stage="embedding"|"indexing", status}`,
 
 - Sentence Transformers support is unit-tested with a fake model. Loading real
   weights was not verified, because this environment cannot reach the model hub.
-- Points of deleted documents stay in Qdrant until M6 reconciliation. Embedding
-  and indexing refuse deleted documents. Retrieval excludes them by filtering on
+- Points of deleted documents and superseded versions stay in Qdrant until a
+  reconciliation pass with repair purges them ([orchestration.md](orchestration.md)).
+  Embedding and indexing refuse deleted documents. Retrieval excludes them by filtering on
   the corpus's chunk sets (see [retrieval.md](retrieval.md)).
 - Vectors in `embedding_vectors` are never garbage-collected. They are shared,
   so deleting a chunk set leaves them in place.
 - Semantic chunking is still deferred. With `hashing@1` it would measure lexical
   overlap, not meaning.
-- Embedding and indexing are invoked explicitly until M6 orchestration.
+- Orchestration (M6) embeds with the configured or selected model only; other
+  models are embedded and indexed explicitly.

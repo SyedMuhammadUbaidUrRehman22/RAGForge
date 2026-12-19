@@ -15,8 +15,8 @@ be repeated.
 - Chunk IDs change with every upstream change (ADR-010). Postings keyed by chunk
   would be rebuilt for unchanged text, which is the same problem ADR-011 solved
   for vectors.
-- Qdrant still holds points of deleted documents and old versions (cleanup is
-  M6), so it cannot define the corpus.
+- Qdrant still holds points of deleted documents and old versions until
+  reconciliation purges them (M6, ADR-013), so it cannot define the corpus.
 - A ranking can only be compared or reproduced if its configuration and corpus
   are known exactly.
 
