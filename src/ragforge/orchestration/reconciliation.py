@@ -33,7 +33,14 @@ from sqlalchemy import Connection, Engine, text
 from ragforge.config import Settings
 from ragforge.domain.errors import NotFoundError
 from ragforge.ingestion.service import readable_source
-from ragforge.observability import record_abandoned, record_finding, record_repair
+from ragforge.observability import (
+    observe_object,
+    observe_vector,
+    record_abandoned,
+    record_finding,
+    record_repair,
+)
+from ragforge.observability.tracing import span
 from ragforge.orchestration.pipeline import Services
 from ragforge.processing.stage import Outcome, is_transient, persistable_message, run_stage, succeed
 from ragforge.storage.objects import split_uri
@@ -137,8 +144,18 @@ class Reconciler:
         def attempt(run: UUID, attempt_id: UUID, started: float) -> Outcome:
             findings.clear()
             for check in selected:
-                for item in self._check(check, threshold, run):
-                    findings.append(self._settle(item, repair))
+                with span(
+                    f"reconciliation.{check}", {"ragforge.check": check, "ragforge.repair": repair}
+                ) as current:
+                    found = repaired_here = 0
+                    for item in self._check(check, threshold, run):
+                        finding = self._settle(item, repair)
+                        findings.append(finding)
+                        found += 1
+                        repaired_here += finding.repaired
+                    current.set_attributes(
+                        {"ragforge.findings": found, "ragforge.repaired": repaired_here}
+                    )
             repaired = sum(finding.repaired for finding in findings)
             with self.engine.begin() as connection:
                 connection.execute(
@@ -365,11 +382,19 @@ class Reconciler:
 
     def _listing(self, bucket: str) -> Iterator[tuple[str, int]]:
         objects = self.services.ingestion.objects
-        if not objects.bucket_exists(bucket):
+        with observe_object("bucket_exists", bucket):
+            exists = objects.bucket_exists(bucket)
+        if not exists:
             return
-        for item in objects.list_objects(bucket, recursive=True):
-            if item.object_name is not None and not item.is_dir:
-                yield f"s3://{bucket}/{item.object_name}", int(item.size or 0)
+        # Listed inside the span, then yielded: a span must not stay open across yields.
+        with observe_object("list", bucket) as call:
+            listed = [
+                (f"s3://{bucket}/{item.object_name}", int(item.size or 0))
+                for item in objects.list_objects(bucket, recursive=True)
+                if item.object_name is not None and not item.is_dir
+            ]
+            call.span.set_attribute("ragforge.objects", len(listed))
+        yield from listed
 
     # Lexical index ------------------------------------------------------------------------
 
@@ -429,7 +454,9 @@ class Reconciler:
             known.add(collection)
             yield from self._collection(collection, model_id)
         prefix = f"{self.settings.qdrant_collection_prefix}_"
-        for existing in sorted(c.name for c in indexing.client.get_collections().collections):
+        with observe_vector("get_collections", prefix.rstrip("_")):
+            listed = indexing.client.get_collections().collections
+        for existing in sorted(c.name for c in listed):
             if existing.startswith(prefix) and existing not in known:
                 yield _Repair(
                     Finding(
@@ -461,7 +488,9 @@ class Reconciler:
                     {"model": model_id, "collection": collection},
                 )
             }
-        if not indexing.client.collection_exists(collection):
+        with observe_vector("collection_exists", collection):
+            exists = indexing.client.collection_exists(collection)
+        if not exists:
             for row in expected.values():
                 yield self._reindex(
                     "missing_collection",
@@ -554,13 +583,17 @@ class Reconciler:
         grouped: dict[UUID | str, dict[str, str | None]] = defaultdict(dict)
         offset: Any = None
         while True:
-            points, offset = self.services.indexing.client.scroll(
-                collection,
-                limit=SCROLL_PAGE,
-                offset=offset,
-                with_payload=models.PayloadSelectorInclude(include=["chunk_set_id", "text_sha256"]),
-                with_vectors=False,
-            )
+            with observe_vector("scroll", collection) as current:
+                points, offset = self.services.indexing.client.scroll(
+                    collection,
+                    limit=SCROLL_PAGE,
+                    offset=offset,
+                    with_payload=models.PayloadSelectorInclude(
+                        include=["chunk_set_id", "text_sha256"]
+                    ),
+                    with_vectors=False,
+                )
+                current.set_attribute("ragforge.points", len(points))
             for point in points:
                 payload = point.payload or {}
                 grouped[_chunk_set_key(payload.get("chunk_set_id"))][str(point.id)] = payload.get(
@@ -596,13 +629,14 @@ class Reconciler:
     ) -> _Repair:
         def action() -> None:
             for start in range(0, len(ids), DELETE_BATCH):
-                self.services.indexing.client.delete(
-                    collection,
-                    points_selector=models.PointIdsList(
-                        points=cast(list[Any], ids[start : start + DELETE_BATCH])
-                    ),
-                    wait=True,
-                )
+                batch = ids[start : start + DELETE_BATCH]
+                with observe_vector("delete", collection) as current:
+                    current.set_attribute("ragforge.points", len(batch))
+                    self.services.indexing.client.delete(
+                        collection,
+                        points_selector=models.PointIdsList(points=cast(list[Any], batch)),
+                        wait=True,
+                    )
             if purge is not None:
                 with self.engine.begin() as connection:
                     _forget_indexed(connection, collection, *purge)

@@ -80,8 +80,11 @@ How an asset reports its result:
 - **Quarantined, or skipped** (deleted document, missing upstream): it logs an
   `AssetObservation` and yields nothing. Dagster then skips the downstream
   assets instead of failing them.
-- **Correlation:** every stage run records the Dagster run ID as its
-  `correlation_id`.
+- **Correlation:** every stage run records the Dagster run's
+  `ragforge/correlation_id` tag as its `correlation_id`, else the run ID. The
+  sensor sets the tag to the correlation ID of the ingestion run that created
+  the version, so the run continues the upload's trace (M7,
+  [observability.md](observability.md)).
 
 **Jobs.**
 

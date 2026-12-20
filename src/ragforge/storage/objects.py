@@ -8,9 +8,20 @@ from minio.error import S3Error
 
 from ragforge.config import Settings
 from ragforge.domain.errors import ArtifactIntegrityError
+from ragforge.observability import observe_object
 
 MISSING_OBJECT_CODES = frozenset({"NoSuchKey", "NoSuchBucket"})
 READ_BLOCK_BYTES = 1024 * 1024
+
+
+def _no_such_key(error: Exception) -> bool:
+    return isinstance(error, S3Error) and error.code == "NoSuchKey"
+
+
+def _missing(error: Exception) -> bool:
+    """A missing key is an answer to a stat or read, not a storage failure."""
+
+    return isinstance(error, S3Error) and error.code in MISSING_OBJECT_CODES
 
 
 def make_client(settings: Settings) -> Minio:
@@ -35,9 +46,16 @@ def split_uri(uri: str) -> tuple[str, str]:
 
 
 def ensure_bucket(client: Minio, bucket: str) -> None:
-    if not client.bucket_exists(bucket):
+    with observe_object("bucket_exists", bucket):
+        exists = client.bucket_exists(bucket)
+    if not exists:
         try:
-            client.make_bucket(bucket)
+            with observe_object(
+                "make_bucket",
+                bucket,
+                tolerate=lambda e: isinstance(e, S3Error) and e.code == "BucketAlreadyOwnedByYou",
+            ):
+                client.make_bucket(bucket)
         except S3Error as error:
             if error.code != "BucketAlreadyOwnedByYou":
                 raise
@@ -60,7 +78,8 @@ def put_immutable(
 
     ensure_bucket(client, bucket)
     try:
-        existing = client.stat_object(bucket, key)
+        with observe_object("stat", bucket, tolerate=_no_such_key):
+            existing = client.stat_object(bucket, key)
     except S3Error as error:
         if error.code != "NoSuchKey":
             raise
@@ -70,9 +89,11 @@ def put_immutable(
                 f"existing object {object_uri(bucket, key)} does not match its content fingerprint"
             )
         return False
-    client.put_object(
-        bucket, key, stream, size, content_type=content_type, metadata={"sha256": sha256}
-    )
+    with observe_object("put", bucket) as call:
+        client.put_object(
+            bucket, key, stream, size, content_type=content_type, metadata={"sha256": sha256}
+        )
+        call.add_bytes("written", size)
     return True
 
 
@@ -81,7 +102,8 @@ def object_matches(client: Minio, uri: str, size: int | None, sha256: str) -> bo
 
     bucket, key = split_uri(uri)
     try:
-        existing = client.stat_object(bucket, key)
+        with observe_object("stat", bucket, tolerate=_missing):
+            existing = client.stat_object(bucket, key)
     except S3Error as error:
         if error.code in MISSING_OBJECT_CODES:
             return False
@@ -105,10 +127,12 @@ def restore_object(
         return False
     bucket, key = split_uri(uri)
     ensure_bucket(client, bucket)
-    client.remove_object(bucket, key)
-    client.put_object(
-        bucket, key, stream, size, content_type=content_type, metadata={"sha256": sha256}
-    )
+    with observe_object("restore", bucket) as call:
+        client.remove_object(bucket, key)
+        client.put_object(
+            bucket, key, stream, size, content_type=content_type, metadata={"sha256": sha256}
+        )
+        call.add_bytes("written", size)
     return True
 
 
@@ -119,23 +143,25 @@ def read_verified(client: Minio, uri: str, sha256: str, size: int | None) -> byt
     """
 
     bucket, key = split_uri(uri)
+    chunks: list[bytes] = []
+    total = 0
     try:
-        response = client.get_object(bucket, key)
+        with observe_object("get", bucket, tolerate=_missing) as call:
+            response = client.get_object(bucket, key)
+            try:
+                for chunk in response.stream(READ_BLOCK_BYTES):
+                    total += len(chunk)
+                    if size is not None and total > size:
+                        break
+                    chunks.append(chunk)
+            finally:
+                response.close()
+                response.release_conn()
+            call.add_bytes("read", total)
     except S3Error as error:
         if error.code in MISSING_OBJECT_CODES:
             raise ArtifactIntegrityError(f"stored artifact {uri} is missing") from error
         raise
-    chunks: list[bytes] = []
-    total = 0
-    try:
-        for chunk in response.stream(READ_BLOCK_BYTES):
-            total += len(chunk)
-            if size is not None and total > size:
-                break
-            chunks.append(chunk)
-    finally:
-        response.close()
-        response.release_conn()
     data = b"".join(chunks)
     if (size is not None and total != size) or hashlib.sha256(data).hexdigest() != sha256:
         raise ArtifactIntegrityError(f"stored artifact {uri} does not match its recorded SHA-256")

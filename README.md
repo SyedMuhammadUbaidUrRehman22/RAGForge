@@ -20,17 +20,19 @@ See [RAGForge_Blueprint.md](RAGForge_Blueprint.md) for the project blueprint and
 | M4 | Incremental embeddings and vector indexing | Done |
 | M5 | BM25, vector, hybrid retrieval, reranking, and retrieval evaluation | Done |
 | M6 | Dagster orchestration, resumable backfills, run history, and reconciliation | Done |
+| M7 | Traces, metrics, dashboards, alerts, and runbooks | Done |
 
-On 2026-12-19, Ruff and strict mypy (56 source files) passed, along with 144 unit
-tests and 68 integration tests run locally against PostgreSQL 17, MinIO, and
-Qdrant 1.15.4.
+On 2026-12-20, Ruff and strict mypy (61 source files) passed, along with 207 unit
+tests and 78 integration tests run locally against PostgreSQL 17, MinIO, and
+Qdrant 1.15.4. promtool and amtool validated the M7 rules and configuration.
 [DEVELOPMENT_LOG.md](DEVELOPMENT_LOG.md) records what each milestone was verified against.
 
 ## Development environment
 
 The repository uses Python 3.12, uv, Docker Compose, PostgreSQL, MinIO, and
 Qdrant. The `documents` extra provides the M2 parsers; the `orchestration` extra
-provides Dagster (M6).
+provides Dagster (M6); the `observability` extra provides OTLP trace export and
+SQL statement spans (M7).
 
 ## Clean checkout
 
@@ -38,7 +40,7 @@ From PowerShell:
 
 ```powershell
 Copy-Item .env.example .env
-uv sync --extra dev --extra documents --extra orchestration --locked
+uv sync --extra dev --extra documents --extra orchestration --extra observability --locked
 docker compose up -d --wait
 uv run alembic upgrade head
 uv run ruff format --check src tests migrations
@@ -66,7 +68,7 @@ Install or restore the development dependency group with the project-local uv
 binary:
 
 ```powershell
-.\.tools\uv\uv.exe sync --extra dev --extra documents --extra orchestration --locked
+.\.tools\uv\uv.exe sync --extra dev --extra documents --extra orchestration --extra observability --locked
 ```
 
 Use `uv.lock` for reproducible development and CI installations. See
@@ -204,3 +206,39 @@ altered, or stale points, a dropped collection, lost Silver artifacts, missing
 postings, and runs abandoned by a crash. See
 [docs/orchestration.md](docs/orchestration.md) and
 [ADR-013](docs/adrs/013-checkpointed-orchestration.md).
+
+## M7 observability
+
+Start Prometheus, Alertmanager, Grafana, and Jaeger, then run the API with trace
+export:
+
+```powershell
+$env:GRAFANA_ADMIN_PASSWORD = "<choose one>"
+docker compose --profile observability up -d --wait
+$env:RAGFORGE_SERVICE_NAME = "ragforge-api"
+$env:RAGFORGE_OTLP_ENDPOINT = "http://localhost:4318"
+uv run uvicorn ragforge.api.app:app --host 127.0.0.1 --port 8000
+curl.exe -i -X POST http://127.0.0.1:8000/documents -F "file=@README.md"
+```
+
+Every response carries an `X-Correlation-ID`. Without its dashes, the same value
+is the trace ID: open `http://localhost:16686/trace/<hex>` in Jaeger. The trace
+covers the request, its stages, and the SQL, object-store, vector-index, and
+model calls below them. When Dagster processes the upload, its steps join the
+same trace.
+
+`GET /metrics` exports HTTP, SQL, storage, and model metrics, plus pipeline
+state read from PostgreSQL at scrape time: throughput, failures, retries,
+quarantine volume, backlog, stalled runs, and storage growth. That state
+includes work done by Dagster and the CLI.
+
+Grafana (http://localhost:3001) has two provisioned dashboards. Prometheus has
+12 alert rules, each linked to a runbook in [docs/runbooks](docs/runbooks/README.md).
+Test the rules with promtool:
+
+```powershell
+docker run --rm -v "${PWD}/infrastructure/prometheus:/etc/prometheus:ro" --entrypoint promtool prom/prometheus:v3.17.0 test rules /etc/prometheus/tests/alerts.test.yml
+```
+
+See [docs/observability.md](docs/observability.md) and
+[ADR-014](docs/adrs/014-correlated-telemetry.md).

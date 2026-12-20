@@ -128,7 +128,7 @@ def cli(services: Services) -> Iterator[CliRunner]:
         patch("ragforge.cli.get_settings", return_value=settings),
         patch.object(Services, "from_settings", return_value=services),
         patch.object(Services, "close"),
-        patch("sqlalchemy.create_engine", return_value=services.engine),
+        patch("ragforge.cli.make_engine", return_value=services.engine),
         patch.object(services.engine, "dispose"),
     ):
         yield CliRunner()

@@ -47,6 +47,12 @@ class Settings(BaseSettings):
 
     environment: Literal["development", "test", "production"] = "development"
     database_url: str = "postgresql+psycopg://ragforge:ragforge_dev@localhost:5432/ragforge"
+    database_connect_timeout_seconds: int = Field(
+        default=5,
+        ge=1,
+        le=300,
+        description="Give up opening a metadata-store connection after this long",
+    )
     minio_endpoint: str = "localhost:9000"
     minio_access_key: str = "ragforge"
     minio_secret_key: SecretStr = SecretStr("ragforge_dev_secret")
@@ -88,6 +94,24 @@ class Settings(BaseSettings):
         default=None, description="Directory the evaluation dataset's paths are relative to"
     )
     log_level: Literal["DEBUG", "INFO", "WARNING", "ERROR", "CRITICAL"] = "INFO"
+    service_name: str = Field(
+        default="ragforge",
+        pattern=r"^[a-z][a-z0-9_.-]{0,62}$",
+        description="OpenTelemetry service.name of this process, e.g. ragforge-api",
+    )
+    otlp_endpoint: str | None = Field(
+        default=None,
+        description="OTLP/HTTP base URL, e.g. http://localhost:4318; unset exports no traces",
+    )
+    trace_sample_ratio: float = Field(
+        default=1.0, ge=0, le=1, description="Share of new traces sampled; children follow"
+    )
+    stalled_run_seconds: int = Field(
+        default=1800, ge=60, description="A run still 'running' after this long counts as stalled"
+    )
+    state_metrics: bool = Field(
+        default=True, description="Serve PostgreSQL-derived state metrics from /metrics"
+    )
 
 
 @lru_cache

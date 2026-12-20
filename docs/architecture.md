@@ -21,7 +21,12 @@ flowchart LR
     Pipeline --> PG[(PostgreSQL control plane)]
     Pipeline --> Object[(MinIO immutable artifacts)]
     Pipeline --> Vector[(Qdrant rebuildable index)]
-    Pipeline --> Telemetry[Structured logs and Prometheus metrics]
+    Pipeline --> Telemetry[Structured logs, traces, and metrics]
+    Telemetry -->|OTLP| Jaeger[(Jaeger traces)]
+    Prometheus[Prometheus and alert rules] -->|scrape /metrics| CLI
+    Prometheus --> Alertmanager
+    Grafana[Grafana dashboards] --> Prometheus
+    Grafana --> Jaeger
     Reconciler[Reconciliation] --> PG
     Reconciler --> Object
     Reconciler --> Vector
@@ -32,6 +37,11 @@ derived artifacts. Qdrant is an index that can be rebuilt from authoritative
 state. Stage calls stay synchronous. Dagster (M6) is an adapter over the same
 Dagster-free pipeline the CLI and API call, and reconciliation repairs derived
 state from authoritative state (ADR-013). Events come later.
+
+A correlation ID is also the trace ID, so one ID names one trace across the API,
+the CLI, and Dagster steps. The API's `/metrics` adds pipeline state read from
+PostgreSQL at scrape time, so alerts see work done by every process (ADR-014,
+[observability.md](observability.md)).
 
 ## Implemented stages
 

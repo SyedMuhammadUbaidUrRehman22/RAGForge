@@ -10,9 +10,18 @@ and records every attempt; if it still fails transiently, the step's Dagster
 retry policy runs it again later. Permanent errors raise `Failure` with retries
 disabled. A quarantine or a skipped stage yields no materialization, so Dagster
 skips the downstream assets instead of failing them.
+
+Correlation and tracing. A run's correlation ID is its ``ragforge/correlation_id`` tag
+when that is a UUID, else its Dagster run ID. Every step opens a ``dagster.step`` span
+inside that correlation, so the step's stage runs, logs, and spans share the trace of
+the API request or CLI command that tagged the run, and flushes its spans before it
+returns because steps may run in short-lived processes. The document sensor tags the run
+it requests for a document with the correlation of the ingestion run that made the
+change, so a document uploaded with ``X-Correlation-ID: X`` is processed under X.
 """
 
-from collections.abc import Iterator, Sequence
+from collections.abc import Callable, Iterator, Sequence
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from functools import cached_property
@@ -22,11 +31,19 @@ from uuid import UUID
 
 import dagster as dg
 import orjson
+from sqlalchemy import text
 
 from ragforge.config import Settings, get_settings
 from ragforge.evaluation.chunking import corpus_files
 from ragforge.evaluation.retrieval import STANDARD_CONFIGURATIONS, RetrievalEvaluator, load_dataset
 from ragforge.observability import configure_logging
+from ragforge.observability.tracing import (
+    CORRELATION_TAG,
+    configure_tracing,
+    correlation_scope,
+    flush_tracing,
+    span,
+)
 from ragforge.orchestration.pipeline import (
     STAGES,
     DocumentPipeline,
@@ -87,6 +104,27 @@ class Platform:
     def retrieval(self) -> RetrievalService:
         return RetrievalService(self.services.engine, self.services.indexing.client, self.settings)
 
+    def ingestion_correlation(self, document: UUID, changed_at: datetime) -> UUID | None:
+        """Correlation of the ingestion run that changed `document` at `changed_at`.
+
+        Ingestion sets ``documents.updated_at`` and closes its run in one transaction, so
+        the run's ``finished_at`` equals the change's ``updated_at``. The query takes the
+        latest succeeded ingestion run finishing at or before `changed_at`: that run, or
+        when none matches exactly (a later transaction touched the row) the nearest earlier
+        one. None when the document has no succeeded ingestion run.
+        """
+
+        with self.services.engine.connect() as connection:
+            found: UUID | None = connection.scalar(
+                text(
+                    "SELECT correlation_id FROM pipeline_runs WHERE stage = 'ingestion' "
+                    "AND status = 'succeeded' AND document_id = :document "
+                    "AND finished_at <= :changed_at ORDER BY finished_at DESC LIMIT 1"
+                ),
+                {"document": document, "changed_at": changed_at},
+            )
+            return found
+
     def close(self) -> None:
         self.services.close()
 
@@ -102,6 +140,7 @@ class Platform:
 def ragforge_resource(context: dg.InitResourceContext) -> Iterator[Platform]:
     settings = get_settings()
     configure_logging(settings.log_level)
+    configure_tracing(settings)
     platform = Platform(
         Services.from_settings(settings), settings, (context.resource_config or {}).get("model")
     )
@@ -113,6 +152,39 @@ def ragforge_resource(context: dg.InitResourceContext) -> Iterator[Platform]:
 
 def _platform(context: Any) -> Platform:
     return cast(Platform, getattr(context.resources, RESOURCE))
+
+
+def run_correlation(run: Any) -> UUID:
+    """The run's `ragforge/correlation_id` tag when it is a UUID, else its run ID."""
+
+    tag = (run.tags or {}).get(CORRELATION_TAG)
+    if tag:
+        try:
+            return UUID(str(tag))
+        except ValueError:
+            pass
+    return UUID(run.run_id)
+
+
+@contextmanager
+def step_scope(context: Any, attributes: dict[str, str | None]) -> Iterator[UUID]:
+    """Run a step body inside its run's correlation and a `dagster.step` span.
+
+    Spans are flushed on the way out: a step may run in a process that exits right after.
+    """
+
+    correlation = run_correlation(context.run)
+    named: dict[str, str] = {"dagster.run_id": context.run.run_id}
+    named.update({key: value for key, value in attributes.items() if value is not None})
+    try:
+        with correlation_scope(correlation), span("dagster.step", named):
+            yield correlation
+    finally:
+        flush_tracing()
+
+
+def _partition(context: Any) -> str | None:
+    return str(context.partition_key) if context.has_partition_key else None
 
 
 def retry_policy(settings: Settings) -> dg.RetryPolicy:
@@ -170,9 +242,11 @@ def _stage_asset(name: str, policy: dg.RetryPolicy | None) -> dg.AssetsDefinitio
         required_resource_keys={RESOURCE},
     )
     def stage_asset(context: dg.AssetExecutionContext) -> Iterator[dg.MaterializeResult[None]]:
-        report = run_document_stage(
-            _platform(context), stage, context.partition_key, context.run.run_id
-        )
+        attributes = {"dagster.asset": name, "dagster.partition": _partition(context)}
+        with step_scope(context, attributes) as correlation:
+            report = run_document_stage(
+                _platform(context), stage, context.partition_key, str(correlation)
+            )
         if report.proceeds:
             yield dg.MaterializeResult(metadata=report_metadata(report))
             return
@@ -207,12 +281,15 @@ def retrieval_evaluation(context: dg.AssetExecutionContext) -> Iterator[dg.Mater
     if dataset is None:
         context.log.info("RAGFORGE_EVALUATION_DATASET is not set; nothing to evaluate")
         return
-    loaded = load_dataset(dataset, platform.settings.evaluation_root or dataset.parent)
-    templates = [
-        template.model_copy(update={"model": platform.model if template.method != "bm25" else None})
-        for template in STANDARD_CONFIGURATIONS
-    ]
-    reports = RetrievalEvaluator(platform.retrieval).evaluate(loaded, templates, k=10)
+    with step_scope(context, {"dagster.asset": "retrieval_evaluation"}):
+        loaded = load_dataset(dataset, platform.settings.evaluation_root or dataset.parent)
+        templates = [
+            template.model_copy(
+                update={"model": platform.model if template.method != "bm25" else None}
+            )
+            for template in STANDARD_CONFIGURATIONS
+        ]
+        reports = RetrievalEvaluator(platform.retrieval).evaluate(loaded, templates, k=10)
     metadata: dict[str, Any] = {
         "dataset_sha256": loaded.sha256,
         "corpus_sha256": reports[0].corpus_sha256,
@@ -237,28 +314,33 @@ def process_day(context: dg.OpExecutionContext) -> None:
 
     platform = _platform(context)
     window = context.partition_time_window
-    documents = platform.pipeline.documents_created_between(window.start, window.end)
-    keys = [str(document) for document in documents]
-    if missing := [k for k in keys if not context.instance.has_dynamic_partition("documents", k)]:
-        context.instance.add_dynamic_partitions("documents", missing)
-    stages = STAGES if context.op_config["refresh_sources"] else STAGES[1:]
     failed: list[tuple[str, Exception]] = []
-    for document in documents:
-        try:
-            reports = platform.pipeline.run(document, stages, UUID(context.run_id))
-        except Exception as error:
-            failed.append((str(document), error))
-            context.log.error(f"document {document} failed: {type(error).__name__}")
-            continue
-        for report in reports:
-            if report.status == "created":
-                context.log_event(
-                    dg.AssetMaterialization(
-                        asset_key=STAGE_ASSETS[report.stage],
-                        partition=str(document),
-                        metadata=report_metadata(report),
+    with step_scope(
+        context, {"dagster.op": "process_day", "dagster.partition": _partition(context)}
+    ) as correlation:
+        documents = platform.pipeline.documents_created_between(window.start, window.end)
+        keys = [str(document) for document in documents]
+        if missing := [
+            k for k in keys if not context.instance.has_dynamic_partition("documents", k)
+        ]:
+            context.instance.add_dynamic_partitions("documents", missing)
+        stages = STAGES if context.op_config["refresh_sources"] else STAGES[1:]
+        for document in documents:
+            try:
+                reports = platform.pipeline.run(document, stages, correlation)
+            except Exception as error:
+                failed.append((str(document), error))
+                context.log.error(f"document {document} failed: {type(error).__name__}")
+                continue
+            for report in reports:
+                if report.status == "created":
+                    context.log_event(
+                        dg.AssetMaterialization(
+                            asset_key=STAGE_ASSETS[report.stage],
+                            partition=str(document),
+                            metadata=report_metadata(report),
+                        )
                     )
-                )
     context.log.info(f"{context.partition_key}: {len(documents) - len(failed)} documents ok")
     if failed:
         raise dg.Failure(
@@ -287,12 +369,13 @@ def reconcile(context: dg.OpExecutionContext) -> None:
     unknown = set(config["checks"]) - set(CHECKS)
     if unknown:
         raise dg.Failure(f"unknown checks: {', '.join(sorted(unknown))}", allow_retries=False)
-    report = _platform(context).reconciler.reconcile(
-        repair=config["repair"],
-        checks=cast(list[Check], config["checks"]),
-        abandoned_after_seconds=config["abandoned_after_seconds"],
-        correlation_id=UUID(context.run_id),
-    )
+    with step_scope(context, {"dagster.op": "reconcile"}) as correlation:
+        report = _platform(context).reconciler.reconcile(
+            repair=config["repair"],
+            checks=cast(list[Check], config["checks"]),
+            abandoned_after_seconds=config["abandoned_after_seconds"],
+            correlation_id=correlation,
+        )
     kinds = sorted({finding.kind for finding in report.findings})
     context.log.info(
         f"reconciliation run {report.run_id}: {report.finding_count} findings "
@@ -308,10 +391,11 @@ def ingest_paths(context: dg.OpExecutionContext) -> None:
     """Ingest local files; the document sensor then schedules their processing."""
 
     platform = _platform(context)
-    files = corpus_files(Path(path) for path in context.op_config["paths"])
-    for file in files:
-        result = platform.services.ingestion.ingest_file(file, UUID(context.run_id))
-        context.log.info(f"{file.name}: {result.outcome} {result.document_id}")
+    with step_scope(context, {"dagster.op": "ingest_paths"}) as correlation:
+        files = corpus_files(Path(path) for path in context.op_config["paths"])
+        for file in files:
+            result = platform.services.ingestion.ingest_file(file, correlation)
+            context.log.info(f"{file.name}: {result.outcome} {result.document_id}")
 
 
 def operation_jobs(policy: dg.RetryPolicy | None) -> list[dg.JobDefinition]:
@@ -390,9 +474,16 @@ def change_key(document: UUID, version: UUID | None, updated_at: datetime) -> st
 
 
 def document_changes(
-    platform: Platform, cursor: SensorCursor, has_partition: Any
+    platform: Platform,
+    cursor: SensorCursor,
+    has_partition: Any,
+    correlation_of: Callable[[UUID, datetime], UUID | None] | None = None,
 ) -> tuple[dg.SensorResult, SensorCursor]:
     """Turn documents changed since the cursor into partitions, runs, and Bronze events.
+
+    With `correlation_of`, each run request is tagged `ragforge/correlation_id` with the
+    correlation of the ingestion run behind the change (`Platform.ingestion_correlation`),
+    so the run continues the trace of the request that ingested the document.
 
     The watermark is read back by `sensor_lookback_seconds` because `updated_at`
     is set when a transaction starts, so a slow transaction can commit a time
@@ -424,7 +515,11 @@ def document_changes(
                 metadata={"version_id": str(change.current_version_id), "source": "external"},
             )
         )
-        runs.append(dg.RunRequest(run_key=key, partition_key=partition))
+        correlation = (
+            correlation_of(change.document_id, change.updated_at) if correlation_of else None
+        )
+        tags = {CORRELATION_TAG: str(correlation)} if correlation else None
+        runs.append(dg.RunRequest(run_key=key, partition_key=partition, tags=tags))
     after = max([change.updated_at for change in changes], default=cursor.after)
     floor = after - lookback if after else None
     kept = [
@@ -454,6 +549,7 @@ def document_sensor(
         ragforge,
         SensorCursor.parse(context.cursor),
         lambda key: context.instance.has_dynamic_partition("documents", key),
+        ragforge.ingestion_correlation,
     )
     return result
 

@@ -15,15 +15,16 @@ from uuid import UUID
 
 from pydantic import BaseModel
 from qdrant_client import QdrantClient, models
-from sqlalchemy import Engine, create_engine, text
+from sqlalchemy import Engine, text
 
 from ragforge.config import Settings
 from ragforge.domain.errors import ArtifactIntegrityError, ConflictError, NotFoundError
 from ragforge.domain.identity import lineage_edge_id
 from ragforge.embeddings import vectors
-from ragforge.observability import record_points
+from ragforge.observability import observe_vector, record_points
 from ragforge.processing.stage import Checkpoint, Outcome, run_stage, succeed
 from ragforge.storage import qdrant
+from ragforge.storage.database import make_engine
 from ragforge.storage.runs import RunSubject
 
 STAGE = "indexing"
@@ -99,7 +100,7 @@ class IndexingService:
     @classmethod
     def from_settings(cls, settings: Settings) -> "IndexingService":
         return cls(
-            create_engine(settings.database_url, pool_pre_ping=True),
+            make_engine(settings),
             qdrant.make_client(settings),
             settings,
         )
@@ -244,7 +245,9 @@ class IndexingService:
             if not rows:
                 return written
             points = [self._point(plan, row) for row in rows]
-            self.client.upsert(plan.collection, points=points, wait=True)
+            with observe_vector("upsert", plan.collection) as current:
+                current.set_attribute("ragforge.points", len(points))
+                self.client.upsert(plan.collection, points=points, wait=True)
             written += len(points)
             after = rows[-1]["chunk_index"]
 

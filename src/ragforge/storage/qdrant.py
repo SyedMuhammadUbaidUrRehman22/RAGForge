@@ -11,6 +11,7 @@ from qdrant_client import QdrantClient, models
 
 from ragforge.config import Settings
 from ragforge.domain.errors import ArtifactIntegrityError
+from ragforge.observability import observe_vector
 
 DISTANCES = {
     "cosine": models.Distance.COSINE,
@@ -39,18 +40,21 @@ def ensure_collection(client: QdrantClient, name: str, dimension: int, distance:
     """Create the collection if needed; an existing one must have the same vector shape."""
 
     expected = DISTANCES[distance]
-    if not client.collection_exists(name):
+    if not _exists(client, name):
         try:
-            client.create_collection(
-                name, vectors_config=models.VectorParams(size=dimension, distance=expected)
-            )
+            with observe_vector("create_collection", name):
+                client.create_collection(
+                    name, vectors_config=models.VectorParams(size=dimension, distance=expected)
+                )
         except Exception:
             # Another indexer may have created it first; the check below decides.
-            if not client.collection_exists(name):
+            if not _exists(client, name):
                 raise
         for field in KEYWORD_FIELDS:
-            client.create_payload_index(name, field, models.PayloadSchemaType.KEYWORD)
-    params = client.get_collection(name).config.params.vectors
+            with observe_vector("create_payload_index", name):
+                client.create_payload_index(name, field, models.PayloadSchemaType.KEYWORD)
+    with observe_vector("get_collection", name):
+        params = client.get_collection(name).config.params.vectors
     if not isinstance(params, models.VectorParams) or (params.size, params.distance) != (
         dimension,
         expected,
@@ -60,6 +64,12 @@ def ensure_collection(client: QdrantClient, name: str, dimension: int, distance:
         )
 
 
+def _exists(client: QdrantClient, name: str) -> bool:
+    with observe_vector("collection_exists", name):
+        return client.collection_exists(name)
+
+
 def count_chunk_set(client: QdrantClient, name: str, chunk_set: UUID) -> int:
     match = models.FieldCondition(key="chunk_set_id", match=models.MatchValue(value=str(chunk_set)))
-    return client.count(name, count_filter=models.Filter(must=[match]), exact=True).count
+    with observe_vector("count", name):
+        return client.count(name, count_filter=models.Filter(must=[match]), exact=True).count

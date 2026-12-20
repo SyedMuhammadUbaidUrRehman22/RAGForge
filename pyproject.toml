@@ -13,6 +13,8 @@ dependencies = [
   "alembic>=1.16,<2",
   "fastapi>=0.116,<1",
   "minio>=7.2,<8",
+  "opentelemetry-api>=1.36,<2",
+  "opentelemetry-sdk>=1.36,<2",
   "orjson>=3.10,<4",
   "prometheus-client>=0.22,<1",
   "psycopg[binary,pool]>=3.2,<4",
@@ -58,12 +60,10 @@ lakehouse = [
   "trino>=0.336,<1",
 ]
 observability = [
-  "opentelemetry-api>=1.36,<2",
   "opentelemetry-exporter-otlp>=1.36,<2",
   "opentelemetry-instrumentation-fastapi>=0.57b0,<1",
   "opentelemetry-instrumentation-psycopg>=0.57b0,<1",
   "opentelemetry-instrumentation-sqlalchemy>=0.57b0,<1",
-  "opentelemetry-sdk>=1.36,<2",
 ]
 dev = [
   "httpx>=0.28,<1",
@@ -107,4 +107,9 @@ packages = ["ragforge"]
 [[tool.mypy.overrides]]
 # The optional `ml` extra is not installed for type checking.
 module = ["sentence_transformers"]
+ignore_missing_imports = true
+
+[[tool.mypy.overrides]]
+# These instrumentation packages of the `observability` extra ship no type information.
+module = ["opentelemetry.instrumentation.fastapi", "opentelemetry.instrumentation.sqlalchemy"]
 ignore_missing_imports = true

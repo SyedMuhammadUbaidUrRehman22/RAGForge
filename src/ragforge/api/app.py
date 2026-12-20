@@ -39,6 +39,10 @@ from ragforge.embeddings.service import EmbeddingResult, EmbeddingService
 from ragforge.evaluation.retrieval import RetrievalEvaluator
 from ragforge.ingestion.service import IngestionResult, IngestionService, upload_uri
 from ragforge.observability import configure_logging, metrics_response
+from ragforge.observability.database import instrument_engine
+from ragforge.observability.http import ObservedFastAPI
+from ragforge.observability.state import register_state_metrics, unregister_state_metrics
+from ragforge.observability.tracing import configure_tracing
 from ragforge.orchestration.history import MAX_LIMIT, RunHistory
 from ragforge.orchestration.pipeline import (
     STAGES,
@@ -137,7 +141,10 @@ def create_app(
     async def lifespan(app: FastAPI) -> AsyncIterator[None]:
         settings = get_settings()
         configure_logging(settings.log_level)
+        configure_tracing(settings)
         ingestion = service or IngestionService.from_settings(settings)
+        # Idempotent: also covers an injected service whose engine was built elsewhere.
+        instrument_engine(ingestion.engine)
         app.state.ingestion = ingestion
         # All stages share one connection pool and object-storage client.
         app.state.normalization = normalization or NormalizationService(
@@ -164,15 +171,20 @@ def create_app(
         )
         app.state.history = RunHistory(ingestion.engine)
         app.state.reconciler = Reconciler(app.state.services, ingestion.settings)
+        if ingestion.settings.state_metrics:
+            # Pipeline state derived from PostgreSQL, whichever process did the work (ADR-014).
+            register_state_metrics(ingestion.engine, ingestion.settings)
         try:
             yield
         finally:
+            if ingestion.settings.state_metrics:
+                unregister_state_metrics()
             if indexing is None:
                 app.state.indexing.client.close()
             if service is None:
                 ingestion.engine.dispose()
 
-    app = FastAPI(title="RAGForge", lifespan=lifespan)
+    app = ObservedFastAPI(title="RAGForge", lifespan=lifespan)
 
     @app.exception_handler(KeyError)
     async def missing(request: Request, error: KeyError) -> JSONResponse:

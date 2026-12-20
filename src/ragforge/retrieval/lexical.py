@@ -19,7 +19,7 @@ from dataclasses import dataclass
 from uuid import UUID, uuid5
 
 from pydantic import BaseModel
-from sqlalchemy import Connection, Engine, create_engine, text
+from sqlalchemy import Connection, Engine, text
 
 from ragforge.config import Settings
 from ragforge.domain.contracts import Chunk
@@ -28,6 +28,7 @@ from ragforge.processing.chunking import chunks_digest
 from ragforge.processing.chunking.service import CHUNK_COLUMNS
 from ragforge.processing.stage import Checkpoint, Outcome, run_stage, succeed
 from ragforge.retrieval.analyzer import DEFAULT_ANALYZER, Analyzer
+from ragforge.storage.database import make_engine
 from ragforge.storage.runs import RunSubject
 
 STAGE = "lexical_indexing"
@@ -72,7 +73,7 @@ class LexicalIndexService:
 
     @classmethod
     def from_settings(cls, settings: Settings) -> "LexicalIndexService":
-        return cls(create_engine(settings.database_url, pool_pre_ping=True), settings)
+        return cls(make_engine(settings), settings)
 
     def index(self, chunk_set: UUID, correlation_id: UUID | None = None) -> LexicalIndexResult:
         """Record postings for every chunk text of a chunk set that has none yet."""

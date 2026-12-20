@@ -540,3 +540,127 @@ Known limitations:
   its own `DAGSTER_HOME`, run storage, and daemon.
 - Orphan objects and unknown collections are reported, never deleted.
 - Lexical postings are still never garbage-collected.
+
+## 2026-12-20 - M7 operational observability
+
+Implemented:
+
+- OpenTelemetry tracing. The API and SDK are now core dependencies. OTLP/HTTP
+  export and SQL statement spans come with the `observability` extra.
+  - `CorrelationIdGenerator` makes a root span opened inside
+    `correlation_scope(id)` use the correlation UUID as its trace ID.
+  - A pure ASGI `CorrelationMiddleware` validates `X-Correlation-ID` (422 for a
+    non-UUID), echoes it on every response, extracts W3C `traceparent`, and
+    names server spans and HTTP metrics by route template.
+  - Each CLI command is one `cli.<command>` trace. `--correlation-id` is on
+    `ingest`, `reprocess`, `build`, `backfill`, `reconcile`, and `retrieve`.
+  - Each Dagster step runs in `step_scope`, a correlation scope plus a
+    `dagster.step` span. The sensor tags each run with the correlation ID of
+    the ingestion run that created the version.
+  - Spans cover stages and their attempts, pipeline runs, object-store,
+    vector-index, and model calls, retrieval phases, reconciliation checks, and
+    SQL statements.
+  - Failed spans hold the exception type and only a message already safe to
+    persist.
+  - Log lines carry `trace_id` and `span_id`.
+- Metrics:
+  - in-process HTTP, SQL statement, object-store (with bytes), vector-index,
+    model-call, and build-info metrics
+  - `StateCollector`, which derives pipeline state from PostgreSQL at scrape
+    time: finished runs and attempts, retries, quarantine volume, open failures,
+    running and stalled runs, backlog per stage, documents, stored records, and
+    storage bytes per layer. It reports `ragforge_state_scrape_success 0` when
+    PostgreSQL is unavailable.
+- `make_engine(settings)`, the single engine factory. It pings pooled
+  connections, sets a connect timeout (`RAGFORGE_DATABASE_CONNECT_TIMEOUT_SECONDS`,
+  default 5 s), and instruments the engine.
+- Provisioning as code under `infrastructure/`:
+  - Prometheus scrape config, 12 recording rules, and 12 alert rules, with
+    promtool unit tests that give every alert a forced error and a healthy case
+  - an Alertmanager route
+  - Grafana datasources and two dashboards: `RAGForge / Service` and
+    `RAGForge / Pipeline`
+  - Compose services for Prometheus 3.17.0, Alertmanager 0.35.1, Grafana
+    13.3.3, and Jaeger 2.23.0 under the `observability` profile, pinned by
+    digest and bound to 127.0.0.1
+- Runbooks for service unavailability, high failure rate, stalled work, and
+  quarantine spikes. Every alert links to one.
+- CI runs promtool `check config` and `test rules`, and validates the
+  observability Compose profile.
+- ADR-014 and `docs/observability.md`.
+
+Decisions:
+
+- A correlation ID is the trace ID. The ID already crosses process boundaries
+  through `pipeline_runs` and Dagster run tags, so the trace does too, with no
+  context propagation through the sensor.
+- Pipeline alerts use state read from PostgreSQL, not counters inside the
+  process that did the work. Dagster step processes and CLI commands exit, and
+  their counters with them. Runs, attempts, and quarantine records are never
+  deleted, so their counts behave as counters.
+- A missing object answered by the store counts as a successful operation. Only
+  failures of the store itself count as object-store errors.
+- `/metrics` and `/health` are counted but not traced. The API traffic recording
+  rules exclude them. Otherwise scrapes, four a minute, would satisfy the error
+  alert's 20-request volume guard on an idle API.
+- SQL spans attach OpenTelemetry's `EngineTracer` to each engine directly.
+  `SQLAlchemyInstrumentor` is a process-wide singleton that would skip a second
+  engine.
+
+Verified locally on 2026-12-20:
+
+- Ruff format and check passed, and strict mypy passed on 61 source files.
+- `dagster definitions validate` passed.
+- 207 unit tests and 78 integration tests passed.
+- promtool `check config` and `test rules` passed: 12 alerts, each with a firing
+  and a quiet case. amtool `check-config` passed, and so did
+  `docker compose --profile observability config`.
+- The backing services were PostgreSQL 17.11, MinIO
+  `cgr.dev/chainguard/minio` (pinned by digest), and Qdrant 1.15.4.
+- New integration tests cover:
+  - an API upload processed by Dagster under the upload's correlation ID
+  - one correlation ID as the trace of every stage, store, and model call of a
+    pipeline run, and a resumed run recording its skipped stages as events
+  - an object-store failure failing the stage span and both the stage and
+    object metrics
+  - state metrics following a document from ingestion to failure
+  - a database outage reported as `ragforge_state_scrape_success 0`
+  - a normalization failure forced through the API, then read back from
+    `/metrics` under the series and labels the alerts use
+- An end-to-end check ran on a separate database (`ragforge_m7_e2e`) and
+  separate buckets (both since removed), with the observability profile up and the API exporting to
+  Jaeger over OTLP:
+  - Prometheus scraped the API.
+  - A document was uploaded, its Bronze object removed, and reprocess called 25
+    times, then once every 10 s for 7 minutes. Every call returned 500 and
+    echoed its correlation ID.
+  - Jaeger returned the trace under the correlation ID's hex, with spans from
+    the HTTP request through `stage.normalization`, `stage.attempt`,
+    `object.get`, and SQL statements.
+  - `RagforgeApiHighErrorRatio` (5-minute `for:`) and, for normalization,
+    `RagforgePipelineStageFailureRatio` (10-minute `for:`) fired and reached
+    Alertmanager with their runbook URLs. `RagforgePipelineBacklogNotDraining`,
+    whose `for:` is 30 minutes, was still pending when the check ended.
+  - Grafana provisioned both dashboards and fetched the trace through its
+    Jaeger datasource. Every dashboard query ran against the live Prometheus
+    without error.
+- Running the runbook SQL found one query that the local `public` schema
+  (still at migration 0004) could not answer. The same query is valid at
+  migration 0007. The other runbook commands were checked against the CLI's
+  options.
+
+Remote CI has not yet run these changes.
+
+Known limitations:
+
+- Grafana opens traces by ID. Its Jaeger health check and service search fail
+  against Jaeger 2.23, which no longer serves the legacy `/api/services`.
+  Search runs in Jaeger's own UI.
+- Jaeger uses in-memory storage, and Alertmanager's receiver has no notifier.
+- The state metrics assume one API replica. Dagster and CLI processes are not
+  scraped, so their in-process latencies are not collected.
+- The first occurrence of a new route and status pair is not counted by
+  `rate()`. A sustained failure is.
+- The PostgreSQL indexes `pipeline_runs (status, stage)` and
+  `stage_attempts (stage, status)` would speed the state queries on large
+  histories. No migration adds them yet.

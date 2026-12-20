@@ -1,18 +1,28 @@
 """Command-line entry point for RAGForge."""
 
+from collections.abc import Iterator
+from contextlib import contextmanager
 from pathlib import Path
 from typing import Annotated
-from uuid import UUID
+from uuid import UUID, uuid4
 
+import structlog
 import typer
 
-from ragforge.config import get_settings
+from ragforge.config import Settings, get_settings
 from ragforge.domain.errors import ConflictError, NotFoundError
 from ragforge.embeddings.indexing import IndexingService
 from ragforge.embeddings.models import default_registry as default_embedders
 from ragforge.embeddings.service import EmbeddingService
 from ragforge.ingestion.service import IngestionService
 from ragforge.observability import configure_logging
+from ragforge.observability.tracing import (
+    configure_tracing,
+    correlation_scope,
+    flush_tracing,
+    span,
+    trace_id_of,
+)
 from ragforge.processing.chunking import (
     DEFAULT_CHUNK_SIZE,
     MAX_CHUNK_SIZE,
@@ -26,8 +36,31 @@ from ragforge.processing.service import NormalizationService
 from ragforge.retrieval.lexical import LexicalIndexService
 from ragforge.retrieval.rerankers import default_registry as default_rerankers
 from ragforge.retrieval.service import RetrievalRequest, RetrievalService
+from ragforge.storage.database import make_engine
 
 app = typer.Typer(help="RAGForge data infrastructure commands.")
+logger = structlog.get_logger()
+
+
+@contextmanager
+def traced(command: str, settings: Settings, correlation_id: UUID | None = None) -> Iterator[UUID]:
+    """Run one command as one trace.
+
+    The correlation ID is `--correlation-id` or a fresh UUID; it is the trace ID of the
+    `cli.<command>` span and of every span below it, the correlation of every run the
+    command records, and the `correlation_id` of its log lines (the first, at debug
+    level, also names the trace). Spans are flushed before the process exits.
+    """
+
+    configure_logging(settings.log_level)
+    configure_tracing(settings)
+    correlation = correlation_id or uuid4()
+    try:
+        with correlation_scope(correlation), span(f"cli.{command}", {"cli.command": command}):
+            logger.debug("cli_command", command=command, trace_id=trace_id_of(correlation))
+            yield correlation
+    finally:
+        flush_tracing()
 
 
 @app.callback()
@@ -47,22 +80,24 @@ def version() -> None:
 def ingest(path: Path, correlation_id: UUID | None = None) -> None:
     """Ingest one Markdown, HTML, PDF, or TXT file into Bronze storage."""
     settings = get_settings()
-    configure_logging(settings.log_level)
-    service = IngestionService.from_settings(settings)
-    try:
-        typer.echo(service.ingest_file(path, correlation_id).model_dump_json())
-    finally:
-        service.engine.dispose()
+    with traced("ingest", settings, correlation_id) as correlation:
+        service = IngestionService.from_settings(settings)
+        try:
+            typer.echo(service.ingest_file(path, correlation).model_dump_json())
+        finally:
+            service.engine.dispose()
 
 
 @app.command("delete")
 def delete_document(document_id: UUID) -> None:
     """Mark a document deleted while retaining its versions and original bytes."""
-    service = IngestionService.from_settings(get_settings())
-    try:
-        typer.echo(service.delete_document(document_id).model_dump_json())
-    finally:
-        service.engine.dispose()
+    settings = get_settings()
+    with traced("delete", settings):
+        service = IngestionService.from_settings(settings)
+        try:
+            typer.echo(service.delete_document(document_id).model_dump_json())
+        finally:
+            service.engine.dispose()
 
 
 @app.command()
@@ -78,15 +113,15 @@ def reprocess(
     Re-running with the same input and configuration does no new work.
     """
     settings = get_settings()
-    configure_logging(settings.log_level)
-    service = NormalizationService.from_settings(settings)
-    try:
-        result = service.normalize(document_id, version_id, parser, correlation_id)
-    except (NotFoundError, ConflictError, ValueError) as error:
-        typer.echo(f"error: {error}", err=True)
-        raise typer.Exit(2) from error
-    finally:
-        service.engine.dispose()
+    with traced("reprocess", settings, correlation_id) as correlation:
+        service = NormalizationService.from_settings(settings)
+        try:
+            result = service.normalize(document_id, version_id, parser, correlation)
+        except (NotFoundError, ConflictError, ValueError) as error:
+            typer.echo(f"error: {error}", err=True)
+            raise typer.Exit(2) from error
+        finally:
+            service.engine.dispose()
     typer.echo(result.model_dump_json())
 
 
@@ -112,15 +147,15 @@ def chunk(
     Re-running with the same input and configuration does no new work.
     """
     settings = get_settings()
-    configure_logging(settings.log_level)
-    service = ChunkingService.from_settings(settings)
-    try:
-        result = service.chunk(normalization_id, chunker, chunk_size, overlap, correlation_id)
-    except (NotFoundError, ConflictError, ValueError) as error:
-        typer.echo(f"error: {error}", err=True)
-        raise typer.Exit(2) from error
-    finally:
-        service.engine.dispose()
+    with traced("chunk", settings, correlation_id) as correlation:
+        service = ChunkingService.from_settings(settings)
+        try:
+            result = service.chunk(normalization_id, chunker, chunk_size, overlap, correlation)
+        except (NotFoundError, ConflictError, ValueError) as error:
+            typer.echo(f"error: {error}", err=True)
+            raise typer.Exit(2) from error
+        finally:
+            service.engine.dispose()
     typer.echo(result.model_dump_json())
 
 
@@ -144,15 +179,15 @@ def embed(
     Re-running with the same input and configuration does no new work.
     """
     settings = get_settings()
-    configure_logging(settings.log_level)
-    service = EmbeddingService.from_settings(settings)
-    try:
-        result = service.embed(chunk_set_id, model, correlation_id)
-    except (NotFoundError, ConflictError, ValueError) as error:
-        typer.echo(f"error: {error}", err=True)
-        raise typer.Exit(2) from error
-    finally:
-        service.engine.dispose()
+    with traced("embed", settings, correlation_id) as correlation:
+        service = EmbeddingService.from_settings(settings)
+        try:
+            result = service.embed(chunk_set_id, model, correlation)
+        except (NotFoundError, ConflictError, ValueError) as error:
+            typer.echo(f"error: {error}", err=True)
+            raise typer.Exit(2) from error
+        finally:
+            service.engine.dispose()
     typer.echo(result.model_dump_json())
 
 
@@ -175,16 +210,16 @@ def index(
     missing points are restored from PostgreSQL.
     """
     settings = get_settings()
-    configure_logging(settings.log_level)
-    service = IndexingService.from_settings(settings)
-    try:
-        result = service.index(embedding_set_id, force, correlation_id)
-    except (NotFoundError, ConflictError, ValueError) as error:
-        typer.echo(f"error: {error}", err=True)
-        raise typer.Exit(2) from error
-    finally:
-        service.engine.dispose()
-        service.client.close()
+    with traced("index", settings, correlation_id) as correlation:
+        service = IndexingService.from_settings(settings)
+        try:
+            result = service.index(embedding_set_id, force, correlation)
+        except (NotFoundError, ConflictError, ValueError) as error:
+            typer.echo(f"error: {error}", err=True)
+            raise typer.Exit(2) from error
+        finally:
+            service.engine.dispose()
+            service.client.close()
     typer.echo(result.model_dump_json())
 
 
@@ -192,15 +227,15 @@ def index(
 def lexical_index(chunk_set_id: UUID, correlation_id: UUID | None = None) -> None:
     """Record BM25 postings for a chunk set; texts indexed before are reused."""
     settings = get_settings()
-    configure_logging(settings.log_level)
-    service = LexicalIndexService.from_settings(settings)
-    try:
-        result = service.index(chunk_set_id, correlation_id)
-    except (NotFoundError, ConflictError, ValueError) as error:
-        typer.echo(f"error: {error}", err=True)
-        raise typer.Exit(2) from error
-    finally:
-        service.engine.dispose()
+    with traced("lexical-index", settings, correlation_id) as correlation:
+        service = LexicalIndexService.from_settings(settings)
+        try:
+            result = service.index(chunk_set_id, correlation)
+        except (NotFoundError, ConflictError, ValueError) as error:
+            typer.echo(f"error: {error}", err=True)
+            raise typer.Exit(2) from error
+        finally:
+            service.engine.dispose()
     typer.echo(result.model_dump_json())
 
 
@@ -208,6 +243,7 @@ def lexical_index(chunk_set_id: UUID, correlation_id: UUID | None = None) -> Non
 def build(
     paths: Annotated[list[Path], typer.Argument(exists=True)],
     model: str | None = None,
+    correlation_id: UUID | None = None,
 ) -> None:
     """Run every stage with default configurations for files or directories.
 
@@ -218,15 +254,16 @@ def build(
     from ragforge.orchestration.sequential import Services, build_files
 
     settings = get_settings()
-    configure_logging(settings.log_level)
-    services = Services.from_settings(settings)
-    try:
-        builds = build_files(services, corpus_files(paths), model)
-    except (NotFoundError, ConflictError, ValueError) as error:
-        typer.echo(f"error: {error}", err=True)
-        raise typer.Exit(2) from error
-    finally:
-        services.close()
+    with traced("build", settings, correlation_id):
+        services = Services.from_settings(settings)
+        try:
+            # Every stage run inside the scope records the command's correlation ID.
+            builds = build_files(services, corpus_files(paths), model)
+        except (NotFoundError, ConflictError, ValueError) as error:
+            typer.echo(f"error: {error}", err=True)
+            raise typer.Exit(2) from error
+        finally:
+            services.close()
     for result in builds:
         typer.echo(result.model_dump_json())
 
@@ -237,15 +274,15 @@ def status(document_id: UUID, model: str | None = None) -> None:
     from ragforge.orchestration.pipeline import DocumentPipeline, Services
 
     settings = get_settings()
-    configure_logging(settings.log_level)
-    services = Services.from_settings(settings)
-    try:
-        typer.echo(DocumentPipeline(services, model).status(document_id).model_dump_json())
-    except (NotFoundError, ConflictError, ValueError) as error:
-        typer.echo(f"error: {error}", err=True)
-        raise typer.Exit(2) from error
-    finally:
-        services.close()
+    with traced("status", settings):
+        services = Services.from_settings(settings)
+        try:
+            typer.echo(DocumentPipeline(services, model).status(document_id).model_dump_json())
+        except (NotFoundError, ConflictError, ValueError) as error:
+            typer.echo(f"error: {error}", err=True)
+            raise typer.Exit(2) from error
+        finally:
+            services.close()
 
 
 @app.command()
@@ -286,35 +323,36 @@ def backfill(
     else:
         stages = STAGES if refresh_sources else STAGES[1:]
     settings = get_settings()
-    configure_logging(settings.log_level)
-    services = Services.from_settings(settings)
-    pipeline = DocumentPipeline(services, model)
     failed = 0
-    try:
-        if day is not None:
-            try:
-                start = datetime.combine(date.fromisoformat(day), datetime.min.time(), UTC)
-            except ValueError as error:
-                typer.echo(f"error: {error}", err=True)
-                raise typer.Exit(2) from error
-            documents = pipeline.documents_created_between(start, start + timedelta(days=1))
-        elif every:
-            documents = [
-                change.document_id
-                for change in pipeline.changes(None, limit=1_000_000)
-                if change.lifecycle_state == "active"
-            ]
-        else:
-            documents = list(document_ids or [])
-        for document in documents:
-            try:
-                for report in pipeline.run(document, stages, correlation_id):
-                    typer.echo(report.model_dump_json())
-            except Exception as error:
-                failed += 1
-                typer.echo(f"error: document {document}: {type(error).__name__}", err=True)
-    finally:
-        services.close()
+    documents: list[UUID] = []
+    with traced("backfill", settings, correlation_id) as correlation:
+        services = Services.from_settings(settings)
+        pipeline = DocumentPipeline(services, model)
+        try:
+            if day is not None:
+                try:
+                    start = datetime.combine(date.fromisoformat(day), datetime.min.time(), UTC)
+                except ValueError as error:
+                    typer.echo(f"error: {error}", err=True)
+                    raise typer.Exit(2) from error
+                documents = pipeline.documents_created_between(start, start + timedelta(days=1))
+            elif every:
+                documents = [
+                    change.document_id
+                    for change in pipeline.changes(None, limit=1_000_000)
+                    if change.lifecycle_state == "active"
+                ]
+            else:
+                documents = list(document_ids or [])
+            for document in documents:
+                try:
+                    for report in pipeline.run(document, stages, correlation):
+                        typer.echo(report.model_dump_json())
+                except Exception as error:
+                    failed += 1
+                    typer.echo(f"error: document {document}: {type(error).__name__}", err=True)
+        finally:
+            services.close()
     if failed:
         typer.echo(f"{failed} of {len(documents)} documents failed", err=True)
         raise typer.Exit(1)
@@ -343,18 +381,18 @@ def reconcile(
         typer.echo(f"error: unknown checks {', '.join(sorted(unknown))}", err=True)
         raise typer.Exit(2)
     settings = get_settings()
-    configure_logging(settings.log_level)
-    services = Services.from_settings(settings)
-    try:
-        checks: list[Check] = [c for c in CHECKS if c in set(check or CHECKS)]
-        report = Reconciler(services, settings).reconcile(
-            repair=repair,
-            checks=checks,
-            abandoned_after_seconds=abandoned_after,
-            correlation_id=correlation_id,
-        )
-    finally:
-        services.close()
+    with traced("reconcile", settings, correlation_id) as correlation:
+        services = Services.from_settings(settings)
+        try:
+            checks: list[Check] = [c for c in CHECKS if c in set(check or CHECKS)]
+            report = Reconciler(services, settings).reconcile(
+                repair=repair,
+                checks=checks,
+                abandoned_after_seconds=abandoned_after,
+                correlation_id=correlation,
+            )
+        finally:
+            services.close()
     typer.echo(report.model_dump_json())
     if report.repaired_count < report.finding_count:
         raise typer.Exit(1)
@@ -369,22 +407,22 @@ def runs(
     limit: Annotated[int, typer.Option(min=1, max=500)] = 20,
 ) -> None:
     """Print recent runs with their attempts, one JSON line each, newest first."""
-    from sqlalchemy import create_engine
 
     from ragforge.orchestration.history import RunHistory
 
     settings = get_settings()
-    engine = create_engine(settings.database_url, pool_pre_ping=True)
-    try:
-        found = RunHistory(engine).runs(
-            correlation_id=correlation_id,
-            document_id=document_id,
-            stage=stage,
-            status=run_status,
-            limit=limit,
-        )
-    finally:
-        engine.dispose()
+    with traced("runs", settings):
+        engine = make_engine(settings)
+        try:
+            found = RunHistory(engine).runs(
+                correlation_id=correlation_id,
+                document_id=document_id,
+                stage=stage,
+                status=run_status,
+                limit=limit,
+            )
+        finally:
+            engine.dispose()
     for run in found:
         typer.echo(run.model_dump_json())
 
@@ -398,18 +436,18 @@ def failures(
     limit: Annotated[int, typer.Option(min=1, max=500)] = 100,
 ) -> None:
     """Print inputs whose latest run failed, with attempt counts, one JSON line each."""
-    from sqlalchemy import create_engine
 
     from ragforge.orchestration.history import RunHistory
 
     settings = get_settings()
-    engine = create_engine(settings.database_url, pool_pre_ping=True)
-    try:
-        found = RunHistory(engine).failures(
-            stage=stage, include_resolved=include_resolved, limit=limit
-        )
-    finally:
-        engine.dispose()
+    with traced("failures", settings):
+        engine = make_engine(settings)
+        try:
+            found = RunHistory(engine).failures(
+                stage=stage, include_resolved=include_resolved, limit=limit
+            )
+        finally:
+            engine.dispose()
     for failure in found:
         typer.echo(failure.model_dump_json())
 
@@ -425,28 +463,29 @@ def retrieve(
     document_id: Annotated[list[UUID] | None, typer.Option()] = None,
     record: Annotated[bool, typer.Option("--record/--no-record")] = True,
     json_output: Annotated[bool, typer.Option("--json")] = False,
+    correlation_id: UUID | None = None,
 ) -> None:
     """Search the current versions of active documents; prints ranked chunks."""
     settings = get_settings()
-    configure_logging(settings.log_level)
-    service = RetrievalService.from_settings(settings)
-    try:
-        request = RetrievalRequest(
-            query=query,
-            method=method,  # type: ignore[arg-type]
-            reranker=reranker,
-            model=model,
-            limit=limit,
-            chunking_fingerprint=chunking_fingerprint,
-            filters={"document_ids": [str(d) for d in document_id]} if document_id else {},
-        )
-        result = service.retrieve(request, record=record)
-    except (NotFoundError, ConflictError, ValueError) as error:
-        typer.echo(f"error: {error}", err=True)
-        raise typer.Exit(2) from error
-    finally:
-        service.client.close()
-        service.engine.dispose()
+    with traced("retrieve", settings, correlation_id) as correlation:
+        service = RetrievalService.from_settings(settings)
+        try:
+            request = RetrievalRequest(
+                query=query,
+                method=method,  # type: ignore[arg-type]
+                reranker=reranker,
+                model=model,
+                limit=limit,
+                chunking_fingerprint=chunking_fingerprint,
+                filters={"document_ids": [str(d) for d in document_id]} if document_id else {},
+            )
+            result = service.retrieve(request, correlation_id=correlation, record=record)
+        except (NotFoundError, ConflictError, ValueError) as error:
+            typer.echo(f"error: {error}", err=True)
+            raise typer.Exit(2) from error
+        finally:
+            service.client.close()
+            service.engine.dispose()
     if json_output:
         typer.echo(result.model_dump_json())
         return
@@ -496,38 +535,38 @@ def evaluate_retrieval(
     )
 
     settings = get_settings()
-    configure_logging(settings.log_level)
-    service = RetrievalService.from_settings(settings)
-    try:
-        loaded = load_dataset(dataset, root)
-        templates = list(STANDARD_CONFIGURATIONS)
-        if configuration:
-            templates = []
-            for item in configuration:
-                method, _, reranker = item.partition("+")
-                templates.append(
-                    RetrievalRequest(
-                        query="-",
-                        method=method,  # type: ignore[arg-type]
-                        reranker=reranker or None,
+    with traced("evaluate-retrieval", settings):
+        service = RetrievalService.from_settings(settings)
+        try:
+            loaded = load_dataset(dataset, root)
+            templates = list(STANDARD_CONFIGURATIONS)
+            if configuration:
+                templates = []
+                for item in configuration:
+                    method, _, reranker = item.partition("+")
+                    templates.append(
+                        RetrievalRequest(
+                            query="-",
+                            method=method,  # type: ignore[arg-type]
+                            reranker=reranker or None,
+                        )
                     )
+            templates = [
+                t.model_copy(
+                    update={
+                        "model": model if t.method != "bm25" else None,
+                        "chunking_fingerprint": chunking_fingerprint,
+                    }
                 )
-        templates = [
-            t.model_copy(
-                update={
-                    "model": model if t.method != "bm25" else None,
-                    "chunking_fingerprint": chunking_fingerprint,
-                }
-            )
-            for t in templates
-        ]
-        reports = RetrievalEvaluator(service).evaluate(loaded, templates, k, record=record)
-    except (NotFoundError, ConflictError, ValueError) as error:
-        typer.echo(f"error: {error}", err=True)
-        raise typer.Exit(2) from error
-    finally:
-        service.client.close()
-        service.engine.dispose()
+                for t in templates
+            ]
+            reports = RetrievalEvaluator(service).evaluate(loaded, templates, k, record=record)
+        except (NotFoundError, ConflictError, ValueError) as error:
+            typer.echo(f"error: {error}", err=True)
+            raise typer.Exit(2) from error
+        finally:
+            service.client.close()
+            service.engine.dispose()
     if json_lines:
         for report in reports:
             typer.echo(report.model_dump_json(exclude={"results"}))

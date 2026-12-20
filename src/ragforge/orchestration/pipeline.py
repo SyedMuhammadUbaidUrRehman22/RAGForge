@@ -12,21 +12,24 @@ from collections.abc import Iterable
 from dataclasses import dataclass
 from datetime import datetime
 from typing import Literal
-from uuid import UUID
+from uuid import UUID, uuid4
 
+from opentelemetry import trace
 from pydantic import BaseModel
-from sqlalchemy import Engine, create_engine, text
+from sqlalchemy import Engine, text
 
 from ragforge.config import Settings
 from ragforge.domain.errors import ConflictError, NotFoundError
 from ragforge.embeddings.indexing import IndexingService
 from ragforge.embeddings.service import EmbeddingService
 from ragforge.ingestion.service import IngestionService, readable_source
+from ragforge.observability.tracing import correlation_scope, current_correlation, span
 from ragforge.processing.chunking.service import ChunkingService
 from ragforge.processing.service import NormalizationService
 from ragforge.processing.stage import Checkpoint
 from ragforge.retrieval.lexical import LexicalIndexService
 from ragforge.storage import qdrant
+from ragforge.storage.database import make_engine
 from ragforge.storage.objects import make_client
 
 Stage = Literal[
@@ -65,7 +68,7 @@ class Services:
     def from_settings(cls, settings: Settings) -> "Services":
         """Every service over one engine, one object client, and one Qdrant client."""
 
-        engine = create_engine(settings.database_url, pool_pre_ping=True)
+        engine = make_engine(settings)
         objects = make_client(settings)
         return cls(
             IngestionService(engine, objects, settings),
@@ -175,17 +178,31 @@ class DocumentPipeline:
         selected = set(stages)
         reports: list[StageReport] = []
         blocked: set[Stage] = set()
-        for stage in STAGES:
-            if stage not in selected:
-                continue
-            upstream = UPSTREAM[stage]
-            if upstream in blocked:
-                blocked.add(stage)
-                continue
-            report = self.run_stage(stage, document, correlation_id)
-            reports.append(report)
-            if not report.proceeds:
-                blocked.add(stage)
+        # One correlation ID for every stage of the run, so they share one trace.
+        correlation = correlation_id or current_correlation() or uuid4()
+        with (
+            correlation_scope(correlation),
+            span(
+                "pipeline.run",
+                {
+                    "ragforge.document_id": str(document),
+                    "ragforge.stages": [stage for stage in STAGES if stage in selected],
+                },
+            ) as current,
+        ):
+            for stage in STAGES:
+                if stage not in selected:
+                    continue
+                upstream = UPSTREAM[stage]
+                if upstream in blocked:
+                    blocked.add(stage)
+                    current.add_event("stage_blocked", {"ragforge.stage": stage})
+                    continue
+                report = self.run_stage(stage, document, correlation)
+                reports.append(report)
+                if not report.proceeds:
+                    blocked.add(stage)
+            current.set_attribute("ragforge.stages_run", len(reports))
         return reports
 
     def run_stage(
@@ -449,6 +466,10 @@ class DocumentPipeline:
     def _finished(report: StageReport, checkpoint: Checkpoint) -> StageReport | None:
         if checkpoint.state == "pending":
             return None
+        trace.get_current_span().add_event(
+            "stage_skipped",
+            {"ragforge.stage": report.stage, "ragforge.checkpoint_state": checkpoint.state},
+        )
         return report.model_copy(
             update={
                 "status": "unchanged" if checkpoint.state == "done" else "quarantined",

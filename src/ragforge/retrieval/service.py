@@ -21,9 +21,10 @@ from typing import Any, Literal
 from uuid import UUID, uuid4
 
 import orjson
+from opentelemetry.util.types import AttributeValue
 from pydantic import BaseModel, Field, JsonValue
 from qdrant_client import QdrantClient, models
-from sqlalchemy import Connection, Engine, create_engine, text
+from sqlalchemy import Connection, Engine, text
 
 from ragforge.config import Settings
 from ragforge.domain.contracts import RetrievalHit, RetrievalQuery, RetrievalRun
@@ -32,7 +33,8 @@ from ragforge.domain.identity import configuration_fingerprint, embedding_model_
 from ragforge.embeddings.embedding_sets import model_fingerprint
 from ragforge.embeddings.models import EmbedderRegistry, EmbeddingModel
 from ragforge.embeddings.models import default_registry as default_embedders
-from ragforge.observability import record_retrieval
+from ragforge.observability import observe_model, observe_vector, record_retrieval
+from ragforge.observability.tracing import correlation_scope, current_correlation, span
 from ragforge.processing.chunking import (
     DEFAULT_CHUNK_RULES,
     DEFAULT_TOKENIZER,
@@ -45,6 +47,7 @@ from ragforge.retrieval.lexical import BM25Parameters, bm25_search
 from ragforge.retrieval.rerankers import Reranker, RerankerInfo, RerankerRegistry
 from ragforge.retrieval.rerankers import default_registry as default_rerankers
 from ragforge.storage import qdrant
+from ragforge.storage.database import make_engine
 
 SCHEMA_VERSION = "1"
 Method = Literal["bm25", "vector", "hybrid"]
@@ -188,7 +191,7 @@ class RetrievalService:
     @classmethod
     def from_settings(cls, settings: Settings) -> "RetrievalService":
         return cls(
-            create_engine(settings.database_url, pool_pre_ping=True),
+            make_engine(settings),
             qdrant.make_client(settings),
             settings,
         )
@@ -241,33 +244,43 @@ class RetrievalService:
         record: bool = True,
         correlation_id: UUID | None = None,
     ) -> RetrievalResult:
-        started = time.perf_counter()
-        documents = self._document_filter(request.filters)
-        plan = self.plan(request)
-        with self.engine.connect() as connection:
-            corpus = self.corpus(connection, plan, documents)
-        ranked = self._rank(plan, corpus, request.query, request.limit)
-        with self.engine.connect() as connection:
-            hits = self._hydrate(connection, ranked)
-        duration = time.perf_counter() - started
-        correlation = correlation_id or uuid4()
-        run_id = None
-        if record:
-            run_id = uuid4()
-            with self.engine.begin() as connection:
-                self._record(connection, run_id, correlation, plan, corpus, request, hits, duration)
-        record_retrieval(plan.method, plan.reranker is not None, duration)
-        return RetrievalResult(
-            retrieval_run_id=run_id,
-            correlation_id=correlation,
-            fingerprint=plan.fingerprint,
-            method=plan.method,
-            reranker=plan.reranker.reranker if plan.reranker else None,
-            model=plan.model.model if plan.model else None,
-            corpus=corpus.summary(),
-            duration_seconds=duration,
-            hits=hits,
-        )
+        correlation = correlation_id or current_correlation() or uuid4()
+        attributes: dict[str, AttributeValue] = {
+            "ragforge.method": request.method,
+            "ragforge.limit": request.limit,
+            "ragforge.reranked": request.reranker is not None,
+            "ragforge.query_length": len(request.query),
+        }
+        with correlation_scope(correlation), span("retrieval.retrieve", attributes) as current:
+            started = time.perf_counter()
+            documents = self._document_filter(request.filters)
+            plan = self.plan(request)
+            with self.engine.connect() as connection:
+                corpus = self.corpus(connection, plan, documents)
+            ranked = self._rank(plan, corpus, request.query, request.limit)
+            with self.engine.connect() as connection:
+                hits = self._hydrate(connection, ranked)
+            duration = time.perf_counter() - started
+            run_id = None
+            if record:
+                run_id = uuid4()
+                with self.engine.begin() as connection:
+                    self._record(
+                        connection, run_id, correlation, plan, corpus, request, hits, duration
+                    )
+            record_retrieval(plan.method, plan.reranker is not None, duration)
+            current.set_attribute("ragforge.hits", len(hits))
+            return RetrievalResult(
+                retrieval_run_id=run_id,
+                correlation_id=correlation,
+                fingerprint=plan.fingerprint,
+                method=plan.method,
+                reranker=plan.reranker.reranker if plan.reranker else None,
+                model=plan.model.model if plan.model else None,
+                corpus=corpus.summary(),
+                duration_seconds=duration,
+                hits=hits,
+            )
 
     @staticmethod
     def _document_filter(filters: dict[str, Any]) -> tuple[UUID, ...] | None:
@@ -325,17 +338,22 @@ class RetrievalService:
             depth = max(depth, self.settings.rerank_depth)
         rankings: dict[str, list[tuple[UUID, float]]] = {}
         if plan.method in ("bm25", "hybrid"):
-            with self.engine.connect() as connection:
-                rankings["bm25"] = bm25_search(
-                    connection, self.analyzer, self.bm25, corpus.lexical, query, depth
-                )
+            with span("retrieval.lexical", {"ragforge.depth": depth}) as current:
+                with self.engine.connect() as connection:
+                    rankings["bm25"] = bm25_search(
+                        connection, self.analyzer, self.bm25, corpus.lexical, query, depth
+                    )
+                current.set_attribute("ragforge.candidates", len(rankings["bm25"]))
         if plan.method in ("vector", "hybrid"):
-            rankings["vector"] = self._vector_search(plan, corpus, query, depth)
+            with span("retrieval.vector", {"ragforge.depth": depth}) as current:
+                rankings["vector"] = self._vector_search(plan, corpus, query, depth)
+                current.set_attribute("ragforge.candidates", len(rankings["vector"]))
         if plan.method == "hybrid":
-            ranked = reciprocal_rank_fusion(
-                {name: [chunk for chunk, _ in ranking] for name, ranking in rankings.items()},
-                self.settings.retrieval_rrf_k,
-            )
+            with span("retrieval.fusion", {"ragforge.rrf_k": self.settings.retrieval_rrf_k}):
+                ranked = reciprocal_rank_fusion(
+                    {name: [chunk for chunk, _ in ranking] for name, ranking in rankings.items()},
+                    self.settings.retrieval_rrf_k,
+                )
         else:
             [(name, ranking)] = rankings.items()
             ranked = [
@@ -344,7 +362,14 @@ class RetrievalService:
         if plan.reranker is not None:
             # Rerank at least `limit` candidates so reranking never shortens the result.
             candidates = ranked[: max(limit, self.settings.rerank_depth)]
-            ranked = self._rerank(plan.reranker, query, candidates)
+            with span(
+                "retrieval.rerank",
+                {
+                    "ragforge.reranker": plan.reranker.reranker,
+                    "ragforge.candidates": len(candidates),
+                },
+            ):
+                ranked = self._rerank(plan.reranker, query, candidates)
         return ranked[:limit]
 
     def _vector_search(
@@ -356,18 +381,24 @@ class RetrievalService:
         name = qdrant.collection_name(
             self.settings.qdrant_collection_prefix, plan.model.model, plan.model_id
         )
-        if not self.client.collection_exists(name):
+        with observe_vector("collection_exists", name):
+            exists = self.client.collection_exists(name)
+        if not exists:
             return []
         condition = models.FieldCondition(
             key="chunk_set_id", match=models.MatchAny(any=[str(c) for c in corpus.vector])
         )
-        points = self.client.query_points(
-            name,
-            query=plan.model.embed_query(query),
-            query_filter=models.Filter(must=[condition]),
-            limit=limit,
-            with_payload=False,
-        ).points
+        with observe_model(plan.model.model, "embed_query", 1):
+            vector = plan.model.embed_query(query)
+        with observe_vector("query", name) as current:
+            points = self.client.query_points(
+                name,
+                query=vector,
+                query_filter=models.Filter(must=[condition]),
+                limit=limit,
+                with_payload=False,
+            ).points
+            current.set_attribute("ragforge.points", len(points))
         ranked = [(UUID(str(point.id)), float(point.score)) for point in points]
         ranked.sort(key=lambda item: (-item[1], str(item[0])))
         return ranked
@@ -383,7 +414,8 @@ class RetrievalService:
                 {"ids": [chunk for chunk, _, _ in ranked]},
             )
             texts = {row.chunk_id: row.text for row in rows}
-        scores = reranker.score(query, [texts[chunk] for chunk, _, _ in ranked])
+        with observe_model(reranker.reranker, "rerank", len(ranked)):
+            scores = reranker.score(query, [texts[chunk] for chunk, _, _ in ranked])
         rescored = [
             (chunk, score, {**ranks, "first_stage": position})
             for position, ((chunk, _, ranks), score) in enumerate(

@@ -2581,6 +2581,8 @@ dependencies = [
     { name = "alembic" },
     { name = "fastapi" },
     { name = "minio" },
+    { name = "opentelemetry-api" },
+    { name = "opentelemetry-sdk" },
     { name = "orjson" },
     { name = "prometheus-client" },
     { name = "psycopg", extra = ["binary", "pool"] },
@@ -2631,12 +2633,10 @@ ml = [
     { name = "tiktoken" },
 ]
 observability = [
-    { name = "opentelemetry-api" },
     { name = "opentelemetry-exporter-otlp" },
     { name = "opentelemetry-instrumentation-fastapi" },
     { name = "opentelemetry-instrumentation-psycopg" },
     { name = "opentelemetry-instrumentation-sqlalchemy" },
-    { name = "opentelemetry-sdk" },
 ]
 orchestration = [
     { name = "dagster" },
@@ -2665,12 +2665,12 @@ requires-dist = [
     { name = "minio", specifier = ">=7.2,<8" },
     { name = "mypy", marker = "extra == 'dev'", specifier = ">=1.17,<2" },
     { name = "numpy", marker = "extra == 'ml'", specifier = ">=2.2,<3" },
-    { name = "opentelemetry-api", marker = "extra == 'observability'", specifier = ">=1.36,<2" },
+    { name = "opentelemetry-api", specifier = ">=1.36,<2" },
     { name = "opentelemetry-exporter-otlp", marker = "extra == 'observability'", specifier = ">=1.36,<2" },
     { name = "opentelemetry-instrumentation-fastapi", marker = "extra == 'observability'", specifier = ">=0.57b0,<1" },
     { name = "opentelemetry-instrumentation-psycopg", marker = "extra == 'observability'", specifier = ">=0.57b0,<1" },
     { name = "opentelemetry-instrumentation-sqlalchemy", marker = "extra == 'observability'", specifier = ">=0.57b0,<1" },
-    { name = "opentelemetry-sdk", marker = "extra == 'observability'", specifier = ">=1.36,<2" },
+    { name = "opentelemetry-sdk", specifier = ">=1.36,<2" },
     { name = "orjson", specifier = ">=3.10,<4" },
     { name = "pre-commit", marker = "extra == 'dev'", specifier = ">=4.3,<5" },
     { name = "prometheus-client", specifier = ">=0.22,<1" },

@@ -1,0 +1,169 @@
+# Alert rules. Every alert carries severity, summary, description, and a runbook_url that
+# names a file in docs/runbooks/. infrastructure/prometheus/tests/alerts.test.yml fires each
+# alert with a forced error and checks that healthy series stay silent.
+#
+# Pipeline alerts use the PostgreSQL-derived metrics, because stages also run in Dagster and
+# the CLI, whose in-process counters this scrape never sees. Request-path alerts use the
+# in-process metrics of the API.
+groups:
+  - name: ragforge-service-unavailable
+    rules:
+      - alert: RagforgeApiDown
+        # Prometheus could not scrape the API. A down target and a crash look the same here.
+        expr: up{job="ragforge-api"} == 0
+        for: 2m
+        labels:
+          severity: critical
+        annotations:
+          summary: RAGForge API is down
+          description: "Prometheus cannot scrape {{ $labels.instance }} (job {{ $labels.job }}) for 2 minutes."
+          runbook_url: https://github.com/SyedMuhammadUbaidUrRehman22/RAGForge/blob/main/docs/runbooks/service-unavailable.md
+
+      - alert: RagforgeMetadataStoreUnavailable
+        # The API is up, but its scrape-time query of PostgreSQL failed.
+        expr: ragforge_state_scrape_success == 0
+        for: 2m
+        labels:
+          severity: critical
+        annotations:
+          summary: RAGForge cannot read PostgreSQL state
+          description: "The state metrics query against PostgreSQL has failed for 2 minutes on {{ $labels.instance }}; pipeline metrics are stale."
+          runbook_url: https://github.com/SyedMuhammadUbaidUrRehman22/RAGForge/blob/main/docs/runbooks/service-unavailable.md
+
+      - alert: RagforgeDatabaseQueryErrors
+        # At least 5 failed statements in 10 minutes, still happening after 5 minutes.
+        expr: sum(increase(ragforge_db_query_errors_total[10m])) >= 5
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: RAGForge database statements are failing
+          description: "{{ $value | printf \"%.0f\" }} SQL statements raised in the last 10 minutes."
+          runbook_url: https://github.com/SyedMuhammadUbaidUrRehman22/RAGForge/blob/main/docs/runbooks/service-unavailable.md
+
+      - alert: RagforgeObjectStoreErrors
+        # Over a quarter of object-store operations failed, with at least 5 failures, for 10 minutes.
+        expr: |
+          ragforge:object_operations_errors:ratio_rate5m > 0.25
+          and
+          sum(increase(ragforge_object_operations_total{outcome="error"}[10m])) >= 5
+        for: 10m
+        labels:
+          severity: critical
+        annotations:
+          summary: Object storage (MinIO) operations are failing
+          description: "{{ $value | humanizePercentage }} of object-store operations failed over the last 5 minutes."
+          runbook_url: https://github.com/SyedMuhammadUbaidUrRehman22/RAGForge/blob/main/docs/runbooks/service-unavailable.md
+
+      - alert: RagforgeVectorIndexErrors
+        # Same shape as the object-store alert, for Qdrant operations.
+        expr: |
+          ragforge:vector_operations_errors:ratio_rate5m > 0.25
+          and
+          sum(increase(ragforge_vector_operations_total{outcome="error"}[10m])) >= 5
+        for: 10m
+        labels:
+          severity: critical
+        annotations:
+          summary: The vector index (Qdrant) operations are failing
+          description: "{{ $value | humanizePercentage }} of vector-index operations failed over the last 5 minutes."
+          runbook_url: https://github.com/SyedMuhammadUbaidUrRehman22/RAGForge/blob/main/docs/runbooks/service-unavailable.md
+
+      - alert: RagforgeObservabilityTargetDown
+        # Alertmanager is the only other scrape target that can still report its own loss.
+        expr: up{job="alertmanager"} == 0
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: Alertmanager is down
+          description: "Prometheus cannot scrape Alertmanager at {{ $labels.instance }}; alerts will not be delivered."
+          runbook_url: https://github.com/SyedMuhammadUbaidUrRehman22/RAGForge/blob/main/docs/runbooks/service-unavailable.md
+
+  - name: ragforge-high-failure-rate
+    rules:
+      - alert: RagforgeApiHighErrorRatio
+        # More than 5% of requests answered 5xx, with at least 20 requests in 10 minutes so a
+        # single failure on a quiet API does not page.
+        expr: |
+          ragforge:http_errors:ratio_rate5m > 0.05
+          and
+          ragforge:http_requests:increase10m >= 20
+        for: 5m
+        labels:
+          severity: critical
+        annotations:
+          summary: RAGForge API is returning many 5xx responses
+          description: "{{ $value | humanizePercentage }} of API requests failed with 5xx over the last 5 minutes."
+          runbook_url: https://github.com/SyedMuhammadUbaidUrRehman22/RAGForge/blob/main/docs/runbooks/high-failure-rate.md
+
+      - alert: RagforgePipelineStageFailureRatio
+        # More than 25% of a stage's finished runs failed in 30 minutes, with at least 3
+        # failures. A stage with no finished runs has no ratio (NaN) and stays quiet.
+        expr: |
+          stage:ragforge_pipeline_runs_failed:ratio30m > 0.25
+          and
+          stage:ragforge_pipeline_runs_failed:increase30m >= 3
+        for: 10m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Pipeline stage {{ $labels.stage }} is failing"
+          description: "{{ $value | humanizePercentage }} of {{ $labels.stage }} runs failed over the last 30 minutes."
+          runbook_url: https://github.com/SyedMuhammadUbaidUrRehman22/RAGForge/blob/main/docs/runbooks/high-failure-rate.md
+
+      - alert: RagforgeStageRetryStorm
+        # At least 30 retried attempts for one stage in 15 minutes: transient errors that are
+        # not clearing, so work is being repeated rather than finished.
+        expr: stage:ragforge_stage_attempt_retries:increase15m >= 30
+        for: 10m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Stage {{ $labels.stage }} is retrying heavily"
+          description: "{{ $value | printf \"%.0f\" }} retried attempts for {{ $labels.stage }} in the last 15 minutes."
+          runbook_url: https://github.com/SyedMuhammadUbaidUrRehman22/RAGForge/blob/main/docs/runbooks/high-failure-rate.md
+
+  - name: ragforge-stalled-work
+    rules:
+      - alert: RagforgePipelineRunsStalled
+        # The state metrics already count only runs older than RAGFORGE_STALLED_RUN_SECONDS
+        # (default 30 minutes), so a short for: only filters scrape noise.
+        expr: ragforge_pipeline_runs_stalled > 0
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Stage {{ $labels.stage }} has stalled runs"
+          description: "{{ $value | printf \"%.0f\" }} {{ $labels.stage }} runs are still running past the stalled threshold."
+          runbook_url: https://github.com/SyedMuhammadUbaidUrRehman22/RAGForge/blob/main/docs/runbooks/stalled-work.md
+
+      - alert: RagforgePipelineBacklogNotDraining
+        # Documents are waiting for a stage and it has finished no successful run for 2 hours.
+        # The unless clause is used instead of and, so a stage that has never succeeded (no
+        # series at all) still alerts; both sides are matched on stage only.
+        expr: |
+          ragforge_backlog_documents > 0
+          unless on (stage)
+          (stage:ragforge_pipeline_runs_succeeded:increase2h > 0)
+        for: 30m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Backlog for {{ $labels.stage }} is not draining"
+          description: "{{ $value | printf \"%.0f\" }} documents wait for {{ $labels.stage }} and no run of it has succeeded in 2 hours."
+          runbook_url: https://github.com/SyedMuhammadUbaidUrRehman22/RAGForge/blob/main/docs/runbooks/stalled-work.md
+
+  - name: ragforge-quarantine
+    rules:
+      - alert: RagforgeQuarantineSpike
+        # At least 10 new quarantine records for one stage in 30 minutes. One bad file is
+        # normal; a batch of them means a parser, a rule, or an upstream source changed.
+        expr: stage:ragforge_quarantine_records:increase30m >= 10
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Quarantine spike in {{ $labels.stage }}"
+          description: "{{ $value | printf \"%.0f\" }} records were quarantined at {{ $labels.stage }} in the last 30 minutes."
+          runbook_url: https://github.com/SyedMuhammadUbaidUrRehman22/RAGForge/blob/main/docs/runbooks/quarantine-spike.md

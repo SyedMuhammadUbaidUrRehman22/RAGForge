@@ -13,7 +13,7 @@ from uuid import UUID, uuid4
 import structlog
 from minio import Minio
 from pydantic import BaseModel
-from sqlalchemy import Connection, Engine, create_engine, text
+from sqlalchemy import Connection, Engine, text
 from structlog.contextvars import bound_contextvars
 
 from ragforge.config import Settings
@@ -21,7 +21,9 @@ from ragforge.domain.contracts import Document, DocumentVersion
 from ragforge.domain.errors import ConflictError, NotFoundError
 from ragforge.domain.identity import document_id, version_id
 from ragforge.observability import record_stage
+from ragforge.observability.tracing import correlation_scope, current_correlation, span
 from ragforge.storage import runs
+from ragforge.storage.database import make_engine
 from ragforge.storage.objects import (
     make_client,
     object_matches,
@@ -89,7 +91,7 @@ class IngestionService:
     @classmethod
     def from_settings(cls, settings: Settings) -> "IngestionService":
         return cls(
-            create_engine(settings.database_url, pool_pre_ping=True),
+            make_engine(settings),
             make_client(settings),
             settings,
         )
@@ -110,8 +112,45 @@ class IngestionService:
         correlation_id: UUID | None = None,
     ) -> IngestionResult:
         run, attempt = uuid4(), uuid4()
-        correlation = correlation_id or uuid4()
+        correlation = correlation_id or current_correlation() or uuid4()
         document = document_id(source, source_uri)
+        with (
+            correlation_scope(correlation),
+            span(
+                f"stage.{STAGE}",
+                {
+                    "ragforge.stage": STAGE,
+                    "ragforge.run_id": str(run),
+                    "ragforge.input_type": "source",
+                    "ragforge.input_id": source_uri,
+                    "ragforge.document_id": str(document),
+                },
+            ) as stage_span,
+            span(
+                "stage.attempt", {"ragforge.attempt_number": 1, "ragforge.attempt_id": str(attempt)}
+            ),
+        ):
+            try:
+                result = self._ingest(
+                    stream, source, source_uri, filename, run, attempt, correlation, document
+                )
+            except Exception:
+                stage_span.set_attributes({"ragforge.outcome": "failed", "ragforge.attempts": 1})
+                raise
+            stage_span.set_attributes({"ragforge.outcome": result.outcome, "ragforge.attempts": 1})
+            return result
+
+    def _ingest(
+        self,
+        stream: BinaryIO,
+        source: Literal["filesystem", "upload"],
+        source_uri: str,
+        filename: str,
+        run: UUID,
+        attempt: UUID,
+        correlation: UUID,
+        document: UUID,
+    ) -> IngestionResult:
         started = perf_counter()
         size = 0
         with self.engine.begin() as connection:

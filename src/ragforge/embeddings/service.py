@@ -13,7 +13,7 @@ from uuid import UUID
 
 import orjson
 from pydantic import BaseModel
-from sqlalchemy import Connection, Engine, create_engine, text
+from sqlalchemy import Connection, Engine, text
 
 from ragforge.config import Settings
 from ragforge.domain.contracts import (
@@ -45,7 +45,7 @@ from ragforge.embeddings.validation import (
     EmbeddingCandidate,
     EmbeddingInput,
 )
-from ragforge.observability import record_embeddings, record_quarantine
+from ragforge.observability import observe_model, record_embeddings, record_quarantine
 from ragforge.processing.chunking import chunks_digest
 from ragforge.processing.chunking.service import CHUNK_COLUMNS
 from ragforge.processing.normalization import Rejection
@@ -57,6 +57,7 @@ from ragforge.processing.stage import (
     succeed,
 )
 from ragforge.processing.validation import RuleSet
+from ragforge.storage.database import make_engine
 from ragforge.storage.runs import RunSubject
 
 STAGE = "embedding"
@@ -157,7 +158,7 @@ class EmbeddingService:
 
     @classmethod
     def from_settings(cls, settings: Settings) -> "EmbeddingService":
-        return cls(create_engine(settings.database_url, pool_pre_ping=True), settings)
+        return cls(make_engine(settings), settings)
 
     def embedders(self) -> list[EmbedderInfo]:
         return self.registry.describe()
@@ -342,7 +343,9 @@ class EmbeddingService:
         size = self.settings.embedding_batch_size
         generated: list[list[float]] = []
         for start in range(0, len(texts), size):
-            generated.extend(model.embed_documents(texts[start : start + size]))
+            batch = texts[start : start + size]
+            with observe_model(model.model, "embed_documents", len(batch)):
+                generated.extend(model.embed_documents(batch))
         if len(generated) != len(texts):
             # A model defect, not a data-quality problem: the run fails.
             raise RuntimeError(f"{model.model} returned {len(generated)} vectors for {len(texts)}")

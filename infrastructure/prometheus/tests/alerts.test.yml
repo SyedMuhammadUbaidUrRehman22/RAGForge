@@ -1,0 +1,456 @@
+# promtool unit tests for rules/recording.yml and rules/alerts.yml.
+#
+#   promtool test rules infrastructure/prometheus/tests/alerts.test.yml
+#
+# For every alert a "forced error" test feeds series that must fire it and a healthy test
+# feeds series that must not. Test series are 1 minute apart.
+rule_files:
+  - ../rules/recording.yml
+  - ../rules/alerts.yml
+
+evaluation_interval: 1m
+
+tests:
+  # RagforgeApiDown: forced error (target down from minute 2); a healthy second target stays quiet
+  - interval: 1m
+    input_series:
+      - series: 'up{job="ragforge-api",instance="host.docker.internal:8000"}'
+        values: '1 1 0 0 0 0 0 0 0 0 0 0'
+      - series: 'up{job="ragforge-api",instance="healthy:8000"}'
+        values: '1+0x11'
+    alert_rule_test:
+      - eval_time: 1m
+        alertname: RagforgeApiDown
+        exp_alerts: []
+      - eval_time: 3m
+        alertname: RagforgeApiDown
+        exp_alerts: []
+      - eval_time: 8m
+        alertname: RagforgeApiDown
+        exp_alerts:
+          - exp_labels:
+              severity: critical
+              job: ragforge-api
+              instance: host.docker.internal:8000
+            exp_annotations:
+              summary: "RAGForge API is down"
+              description: "Prometheus cannot scrape host.docker.internal:8000 (job ragforge-api) for 2 minutes."
+              runbook_url: https://github.com/SyedMuhammadUbaidUrRehman22/RAGForge/blob/main/docs/runbooks/service-unavailable.md
+
+  # RagforgeApiDown: healthy
+  - interval: 1m
+    input_series:
+      - series: 'up{job="ragforge-api",instance="host.docker.internal:8000"}'
+        values: '1+0x11'
+    alert_rule_test:
+      - eval_time: 10m
+        alertname: RagforgeApiDown
+        exp_alerts: []
+
+  # RagforgeMetadataStoreUnavailable: forced error (PostgreSQL scrape fails from minute 2)
+  - interval: 1m
+    input_series:
+      - series: 'ragforge_state_scrape_success{job="ragforge-api",instance="host.docker.internal:8000"}'
+        values: '1 1 0 0 0 0 0 0 0 0 0 0'
+    alert_rule_test:
+      - eval_time: 3m
+        alertname: RagforgeMetadataStoreUnavailable
+        exp_alerts: []
+      - eval_time: 8m
+        alertname: RagforgeMetadataStoreUnavailable
+        exp_alerts:
+          - exp_labels:
+              severity: critical
+              job: ragforge-api
+              instance: host.docker.internal:8000
+            exp_annotations:
+              summary: "RAGForge cannot read PostgreSQL state"
+              description: "The state metrics query against PostgreSQL has failed for 2 minutes on host.docker.internal:8000; pipeline metrics are stale."
+              runbook_url: https://github.com/SyedMuhammadUbaidUrRehman22/RAGForge/blob/main/docs/runbooks/service-unavailable.md
+
+  # RagforgeMetadataStoreUnavailable: healthy
+  - interval: 1m
+    input_series:
+      - series: 'ragforge_state_scrape_success{job="ragforge-api",instance="host.docker.internal:8000"}'
+        values: '1+0x11'
+    alert_rule_test:
+      - eval_time: 10m
+        alertname: RagforgeMetadataStoreUnavailable
+        exp_alerts: []
+
+  # RagforgeDatabaseQueryErrors: forced error (1 failed statement a minute)
+  - interval: 1m
+    input_series:
+      - series: 'ragforge_db_query_errors_total{operation="select"}'
+        values: '0+1x30'
+    alert_rule_test:
+      - eval_time: 8m
+        alertname: RagforgeDatabaseQueryErrors
+        exp_alerts: []
+      - eval_time: 20m
+        alertname: RagforgeDatabaseQueryErrors
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+            exp_annotations:
+              summary: "RAGForge database statements are failing"
+              description: "10 SQL statements raised in the last 10 minutes."
+              runbook_url: https://github.com/SyedMuhammadUbaidUrRehman22/RAGForge/blob/main/docs/runbooks/service-unavailable.md
+
+  # RagforgeDatabaseQueryErrors: healthy (no errors) and a trickle below the threshold
+  - interval: 1m
+    input_series:
+      - series: 'ragforge_db_query_errors_total{operation="select"}'
+        values: '0+0x30'
+      - series: 'ragforge_db_query_errors_total{operation="insert"}'
+        values: '0+0.2x30'
+    alert_rule_test:
+      - eval_time: 25m
+        alertname: RagforgeDatabaseQueryErrors
+        exp_alerts: []
+
+  # RagforgeObjectStoreErrors: forced error (half of operations fail)
+  - interval: 1m
+    input_series:
+      - series: 'ragforge_object_operations_total{operation="x",outcome="ok"}'
+        values: '0+30x40'
+      - series: 'ragforge_object_operations_total{operation="x",outcome="error"}'
+        values: '0+30x40'
+    alert_rule_test:
+      - eval_time: 8m
+        alertname: RagforgeObjectStoreErrors
+        exp_alerts: []
+      - eval_time: 25m
+        alertname: RagforgeObjectStoreErrors
+        exp_alerts:
+          - exp_labels:
+              severity: critical
+            exp_annotations:
+              summary: "Object storage (MinIO) operations are failing"
+              description: "50% of object-store operations failed over the last 5 minutes."
+              runbook_url: https://github.com/SyedMuhammadUbaidUrRehman22/RAGForge/blob/main/docs/runbooks/service-unavailable.md
+
+  # RagforgeObjectStoreErrors: healthy, a trickle of errors, and a high ratio from too few errors
+  - interval: 1m
+    input_series:
+      - series: 'ragforge_object_operations_total{operation="x",outcome="ok"}'
+        values: '0+60x40'
+      - series: 'ragforge_object_operations_total{operation="x",outcome="error"}'
+        values: '0+1x40'
+    alert_rule_test:
+      - eval_time: 30m
+        alertname: RagforgeObjectStoreErrors
+        exp_alerts: []
+
+  # RagforgeObjectStoreErrors: every operation fails but fewer than 5 in 10 minutes
+  - interval: 1m
+    input_series:
+      - series: 'ragforge_object_operations_total{operation="x",outcome="ok"}'
+        values: '0+0x40'
+      - series: 'ragforge_object_operations_total{operation="x",outcome="error"}'
+        values: '0+0.4x40'
+    alert_rule_test:
+      - eval_time: 30m
+        alertname: RagforgeObjectStoreErrors
+        exp_alerts: []
+
+  # RagforgeVectorIndexErrors: forced error (half of operations fail)
+  - interval: 1m
+    input_series:
+      - series: 'ragforge_vector_operations_total{operation="x",outcome="ok"}'
+        values: '0+30x40'
+      - series: 'ragforge_vector_operations_total{operation="x",outcome="error"}'
+        values: '0+30x40'
+    alert_rule_test:
+      - eval_time: 8m
+        alertname: RagforgeVectorIndexErrors
+        exp_alerts: []
+      - eval_time: 25m
+        alertname: RagforgeVectorIndexErrors
+        exp_alerts:
+          - exp_labels:
+              severity: critical
+            exp_annotations:
+              summary: "The vector index (Qdrant) operations are failing"
+              description: "50% of vector-index operations failed over the last 5 minutes."
+              runbook_url: https://github.com/SyedMuhammadUbaidUrRehman22/RAGForge/blob/main/docs/runbooks/service-unavailable.md
+
+  # RagforgeVectorIndexErrors: healthy, a trickle of errors, and a high ratio from too few errors
+  - interval: 1m
+    input_series:
+      - series: 'ragforge_vector_operations_total{operation="x",outcome="ok"}'
+        values: '0+60x40'
+      - series: 'ragforge_vector_operations_total{operation="x",outcome="error"}'
+        values: '0+1x40'
+    alert_rule_test:
+      - eval_time: 30m
+        alertname: RagforgeVectorIndexErrors
+        exp_alerts: []
+
+  # RagforgeVectorIndexErrors: every operation fails but fewer than 5 in 10 minutes
+  - interval: 1m
+    input_series:
+      - series: 'ragforge_vector_operations_total{operation="x",outcome="ok"}'
+        values: '0+0x40'
+      - series: 'ragforge_vector_operations_total{operation="x",outcome="error"}'
+        values: '0+0.4x40'
+    alert_rule_test:
+      - eval_time: 30m
+        alertname: RagforgeVectorIndexErrors
+        exp_alerts: []
+
+  # RagforgeObservabilityTargetDown: forced error (Alertmanager down from minute 1)
+  - interval: 1m
+    input_series:
+      - series: 'up{job="alertmanager",instance="alertmanager:9093"}'
+        values: '1 0 0 0 0 0 0 0 0 0 0 0 0'
+      - series: 'up{job="prometheus",instance="localhost:9090"}'
+        values: '1+0x12'
+    alert_rule_test:
+      - eval_time: 4m
+        alertname: RagforgeObservabilityTargetDown
+        exp_alerts: []
+      - eval_time: 10m
+        alertname: RagforgeObservabilityTargetDown
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              job: alertmanager
+              instance: alertmanager:9093
+            exp_annotations:
+              summary: "Alertmanager is down"
+              description: "Prometheus cannot scrape Alertmanager at alertmanager:9093; alerts will not be delivered."
+              runbook_url: https://github.com/SyedMuhammadUbaidUrRehman22/RAGForge/blob/main/docs/runbooks/service-unavailable.md
+
+  # RagforgeObservabilityTargetDown: healthy
+  - interval: 1m
+    input_series:
+      - series: 'up{job="alertmanager",instance="alertmanager:9093"}'
+        values: '1+0x12'
+    alert_rule_test:
+      - eval_time: 10m
+        alertname: RagforgeObservabilityTargetDown
+        exp_alerts: []
+
+  # RagforgeApiHighErrorRatio: forced error (half of requests answer 500)
+  - interval: 1m
+    input_series:
+      - series: 'ragforge_http_requests_total{method="GET",route="/documents",status_code="200"}'
+        values: '0+30x30'
+      - series: 'ragforge_http_requests_total{method="GET",route="/documents",status_code="500"}'
+        values: '0+30x30'
+    alert_rule_test:
+      - eval_time: 4m
+        alertname: RagforgeApiHighErrorRatio
+        exp_alerts: []
+      - eval_time: 15m
+        alertname: RagforgeApiHighErrorRatio
+        exp_alerts:
+          - exp_labels:
+              severity: critical
+            exp_annotations:
+              summary: "RAGForge API is returning many 5xx responses"
+              description: "50% of API requests failed with 5xx over the last 5 minutes."
+              runbook_url: https://github.com/SyedMuhammadUbaidUrRehman22/RAGForge/blob/main/docs/runbooks/high-failure-rate.md
+
+  # RagforgeApiHighErrorRatio: healthy (1.6% errors) and a quiet API whose few requests all fail
+  - interval: 1m
+    input_series:
+      - series: 'ragforge_http_requests_total{method="GET",route="/documents",status_code="200"}'
+        values: '0+60x30'
+      - series: 'ragforge_http_requests_total{method="GET",route="/documents",status_code="500"}'
+        values: '0+1x30'
+    alert_rule_test:
+      - eval_time: 20m
+        alertname: RagforgeApiHighErrorRatio
+        exp_alerts: []
+
+  # RagforgeApiHighErrorRatio: under 20 requests in 10 minutes
+  - interval: 1m
+    input_series:
+      - series: 'ragforge_http_requests_total{method="GET",route="/documents",status_code="200"}'
+        values: '0+0x30'
+      - series: 'ragforge_http_requests_total{method="GET",route="/documents",status_code="500"}'
+        values: '0+1x30'
+    alert_rule_test:
+      - eval_time: 20m
+        alertname: RagforgeApiHighErrorRatio
+        exp_alerts: []
+
+  # RagforgeApiHighErrorRatio: an idle API whose only steady traffic is scrapes and probes;
+  # they must neither satisfy the volume guard nor count toward the ratio
+  - interval: 1m
+    input_series:
+      - series: 'ragforge_http_requests_total{method="GET",route="/metrics",status_code="200"}'
+        values: '0+4x30'
+      - series: 'ragforge_http_requests_total{method="GET",route="/health",status_code="200"}'
+        values: '0+2x30'
+      - series: 'ragforge_http_requests_total{method="GET",route="/documents",status_code="500"}'
+        values: '0+1x30'
+    alert_rule_test:
+      - eval_time: 20m
+        alertname: RagforgeApiHighErrorRatio
+        exp_alerts: []
+
+  # RagforgePipelineStageFailureRatio: forced error (chunking fails half its runs); embedding is healthy; indexing fails too few runs
+  - interval: 1m
+    input_series:
+      - series: 'ragforge_pipeline_runs_finished_total{stage="chunking",status="failed"}'
+        values: '0+1x60'
+      - series: 'ragforge_pipeline_runs_finished_total{stage="chunking",status="succeeded"}'
+        values: '0+1x60'
+      - series: 'ragforge_pipeline_runs_finished_total{stage="embedding",status="failed"}'
+        values: '0+0x60'
+      - series: 'ragforge_pipeline_runs_finished_total{stage="embedding",status="succeeded"}'
+        values: '0+1x60'
+      - series: 'ragforge_pipeline_runs_finished_total{stage="indexing",status="failed"}'
+        values: '0+0.05x60'
+      - series: 'ragforge_pipeline_runs_finished_total{stage="indexing",status="succeeded"}'
+        values: '0+0x60'
+    alert_rule_test:
+      - eval_time: 5m
+        alertname: RagforgePipelineStageFailureRatio
+        exp_alerts: []
+      - eval_time: 45m
+        alertname: RagforgePipelineStageFailureRatio
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              stage: chunking
+            exp_annotations:
+              summary: "Pipeline stage chunking is failing"
+              description: "50% of chunking runs failed over the last 30 minutes."
+              runbook_url: https://github.com/SyedMuhammadUbaidUrRehman22/RAGForge/blob/main/docs/runbooks/high-failure-rate.md
+
+  # RagforgeStageRetryStorm: forced error (embedding retries 3 attempts a minute); chunking is calm
+  - interval: 1m
+    input_series:
+      - series: 'ragforge_stage_attempt_retries_total{stage="embedding"}'
+        values: '0+3x60'
+      - series: 'ragforge_stage_attempt_retries_total{stage="chunking"}'
+        values: '0+1x60'
+    alert_rule_test:
+      - eval_time: 5m
+        alertname: RagforgeStageRetryStorm
+        exp_alerts: []
+      - eval_time: 45m
+        alertname: RagforgeStageRetryStorm
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              stage: embedding
+            exp_annotations:
+              summary: "Stage embedding is retrying heavily"
+              description: "45 retried attempts for embedding in the last 15 minutes."
+              runbook_url: https://github.com/SyedMuhammadUbaidUrRehman22/RAGForge/blob/main/docs/runbooks/high-failure-rate.md
+
+  # RagforgePipelineRunsStalled: forced error (2 embedding runs stalled from minute 2); chunking has none
+  - interval: 1m
+    input_series:
+      - series: 'ragforge_pipeline_runs_stalled{stage="embedding"}'
+        values: '0 0 2 2 2 2 2 2 2 2 2 2'
+      - series: 'ragforge_pipeline_runs_stalled{stage="chunking"}'
+        values: '0+0x11'
+    alert_rule_test:
+      - eval_time: 5m
+        alertname: RagforgePipelineRunsStalled
+        exp_alerts: []
+      - eval_time: 10m
+        alertname: RagforgePipelineRunsStalled
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              stage: embedding
+            exp_annotations:
+              summary: "Stage embedding has stalled runs"
+              description: "2 embedding runs are still running past the stalled threshold."
+              runbook_url: https://github.com/SyedMuhammadUbaidUrRehman22/RAGForge/blob/main/docs/runbooks/stalled-work.md
+
+  # RagforgePipelineBacklogNotDraining: forced error (embedding and indexing have a backlog and no successes); chunking drains; lexical_indexing has no backlog
+  - interval: 1m
+    input_series:
+      - series: 'ragforge_backlog_documents{stage="embedding"}'
+        values: '5+0x120'
+      - series: 'ragforge_pipeline_runs_finished_total{stage="embedding",status="succeeded"}'
+        values: '40+0x120'
+      - series: 'ragforge_backlog_documents{stage="indexing"}'
+        values: '5+0x120'
+      - series: 'ragforge_backlog_documents{stage="chunking"}'
+        values: '5+0x120'
+      - series: 'ragforge_pipeline_runs_finished_total{stage="chunking",status="succeeded"}'
+        values: '0+1x120'
+      - series: 'ragforge_backlog_documents{stage="lexical_indexing"}'
+        values: '0+0x120'
+      - series: 'ragforge_pipeline_runs_finished_total{stage="lexical_indexing",status="succeeded"}'
+        values: '0+0x120'
+    alert_rule_test:
+      - eval_time: 20m
+        alertname: RagforgePipelineBacklogNotDraining
+        exp_alerts: []
+      - eval_time: 90m
+        alertname: RagforgePipelineBacklogNotDraining
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              stage: embedding
+            exp_annotations:
+              summary: "Backlog for embedding is not draining"
+              description: "5 documents wait for embedding and no run of it has succeeded in 2 hours."
+              runbook_url: https://github.com/SyedMuhammadUbaidUrRehman22/RAGForge/blob/main/docs/runbooks/stalled-work.md
+          - exp_labels:
+              severity: warning
+              stage: indexing
+            exp_annotations:
+              summary: "Backlog for indexing is not draining"
+              description: "5 documents wait for indexing and no run of it has succeeded in 2 hours."
+              runbook_url: https://github.com/SyedMuhammadUbaidUrRehman22/RAGForge/blob/main/docs/runbooks/stalled-work.md
+
+  # RagforgeQuarantineSpike: forced error (normalization quarantines a record a minute); chunking is calm
+  - interval: 1m
+    input_series:
+      - series: 'ragforge_quarantine_records_total{stage="normalization"}'
+        values: '0+1x60'
+      - series: 'ragforge_quarantine_records_total{stage="chunking"}'
+        values: '0+0.1x60'
+    alert_rule_test:
+      - eval_time: 5m
+        alertname: RagforgeQuarantineSpike
+        exp_alerts: []
+      - eval_time: 45m
+        alertname: RagforgeQuarantineSpike
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              stage: normalization
+            exp_annotations:
+              summary: "Quarantine spike in normalization"
+              description: "30 records were quarantined at normalization in the last 30 minutes."
+              runbook_url: https://github.com/SyedMuhammadUbaidUrRehman22/RAGForge/blob/main/docs/runbooks/quarantine-spike.md
+
+  # Recording rules the dashboards and alerts share.
+  - interval: 1m
+    input_series:
+      - series: 'ragforge_http_requests_total{method="GET",route="/documents",status_code="200"}'
+        values: '0+90x20'
+      - series: 'ragforge_http_requests_total{method="GET",route="/documents",status_code="503"}'
+        values: '0+30x20'
+      - series: 'ragforge_pipeline_runs_finished_total{stage="chunking",status="failed"}'
+        values: '0+1x60'
+      - series: 'ragforge_pipeline_runs_finished_total{stage="chunking",status="succeeded"}'
+        values: '0+3x60'
+    promql_expr_test:
+      - expr: ragforge:http_errors:ratio_rate5m
+        eval_time: 15m
+        exp_samples:
+          - labels: 'ragforge:http_errors:ratio_rate5m'
+            value: 0.25
+      - expr: ragforge:http_requests:rate5m
+        eval_time: 15m
+        exp_samples:
+          - labels: 'ragforge:http_requests:rate5m'
+            value: 2
+      - expr: round(stage:ragforge_pipeline_runs_failed:ratio30m, 0.01)
+        eval_time: 45m
+        exp_samples:
+          - labels: '{stage="chunking"}'
+            value: 0.25

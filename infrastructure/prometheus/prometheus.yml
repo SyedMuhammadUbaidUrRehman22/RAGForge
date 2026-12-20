@@ -1,0 +1,33 @@
+# Prometheus for local RAGForge development. Mounted into the `prometheus` compose service
+# (docker compose --profile observability up -d). The API runs on the host, not in compose,
+# so it is reached through host.docker.internal.
+global:
+  scrape_interval: 15s
+  evaluation_interval: 15s
+  external_labels:
+    environment: local
+
+rule_files:
+  - /etc/prometheus/rules/*.yml
+
+alerting:
+  alertmanagers:
+    - static_configs:
+        - targets: ["alertmanager:9093"]
+
+scrape_configs:
+  - job_name: prometheus
+    static_configs:
+      - targets: ["localhost:9090"]
+
+  - job_name: alertmanager
+    static_configs:
+      - targets: ["alertmanager:9093"]
+
+  # `ragforge serve`/uvicorn on the host. /metrics serves the in-process metrics plus the
+  # PostgreSQL-derived state metrics, which also cover work done by Dagster and the CLI.
+  - job_name: ragforge-api
+    metrics_path: /metrics
+    scrape_timeout: 10s
+    static_configs:
+      - targets: ["host.docker.internal:8000"]

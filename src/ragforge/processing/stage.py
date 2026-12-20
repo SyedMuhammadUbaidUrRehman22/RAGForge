@@ -14,6 +14,7 @@ from uuid import UUID, uuid4
 
 import structlog
 from minio.error import S3Error
+from opentelemetry.util.types import AttributeValue
 from qdrant_client.http.exceptions import ResponseHandlingException, UnexpectedResponse
 from sqlalchemy import Connection, Engine
 from sqlalchemy.exc import OperationalError
@@ -22,6 +23,7 @@ from urllib3.exceptions import HTTPError
 
 from ragforge.domain.errors import ArtifactIntegrityError, ConflictError
 from ragforge.observability import record_retry, record_stage
+from ragforge.observability.tracing import correlation_scope, current_correlation, span
 from ragforge.storage import runs
 from ragforge.storage.runs import RunSubject
 
@@ -106,27 +108,57 @@ def run_stage(
     The final error is re-raised after it is recorded.
     """
 
-    run, correlation = uuid4(), correlation_id or uuid4()
+    run = uuid4()
+    correlation = correlation_id or current_correlation() or uuid4()
+    attributes: dict[str, AttributeValue] = {
+        "ragforge.stage": stage,
+        "ragforge.run_id": str(run),
+        "ragforge.input_type": subject.input_type,
+        "ragforge.input_id": subject.input_id,
+    }
+    if subject.document_id is not None:
+        attributes["ragforge.document_id"] = str(subject.document_id)
     started = perf_counter()
-    with engine.begin() as connection:
-        runs.start_run(connection, run, correlation, stage, subject)
-    with bound_contextvars(run_id=str(run), correlation_id=str(correlation), **context):
+    with (
+        correlation_scope(correlation),
+        span(
+            f"stage.{stage}",
+            attributes,
+            failure_message=lambda error: persistable_message(stage, error),
+        ) as stage_span,
+        bound_contextvars(run_id=str(run), correlation_id=str(correlation), **context),
+    ):
+        with engine.begin() as connection:
+            runs.start_run(connection, run, correlation, stage, subject)
         number = 0
         while True:
             number += 1
             attempt_id = uuid4()
             attempt_started = perf_counter()
+            retry = False
             try:
-                with engine.begin() as connection:
-                    runs.start_attempt(connection, attempt_id, run, stage, number)
-                outcome = attempt(run, attempt_id, attempt_started)
+                with span(
+                    "stage.attempt",
+                    {"ragforge.attempt_number": number, "ragforge.attempt_id": str(attempt_id)},
+                    failure_message=lambda error: persistable_message(stage, error),
+                ) as attempt_span:
+                    try:
+                        with engine.begin() as connection:
+                            runs.start_attempt(connection, attempt_id, run, stage, number)
+                        outcome = attempt(run, attempt_id, attempt_started)
+                    except Exception as error:
+                        retry = is_transient(error) and number < max_attempts
+                        attempt_span.set_attribute("ragforge.retry", retry)
+                        _record_failure(
+                            engine, stage, run, attempt_id, attempt_started, error, final=not retry
+                        )
+                        raise
                 break
             except Exception as error:
-                retry = is_transient(error) and number < max_attempts
-                _record_failure(
-                    engine, stage, run, attempt_id, attempt_started, error, final=not retry
-                )
                 if not retry:
+                    stage_span.set_attributes(
+                        {"ragforge.outcome": "failed", "ragforge.attempts": number}
+                    )
                     record_stage(stage, "failed", perf_counter() - started)
                     logger.error(
                         f"{stage}_failed", error_type=type(error).__name__, attempts=number
@@ -141,6 +173,7 @@ def run_stage(
                     delay_seconds=delay,
                 )
                 sleep(delay)
+        stage_span.set_attributes({"ragforge.outcome": outcome, "ragforge.attempts": number})
         record_stage(stage, outcome, perf_counter() - started)
         logger.info(f"{stage}_finished", outcome=outcome, attempts=number)
     return StageRun(run, correlation, outcome, number)

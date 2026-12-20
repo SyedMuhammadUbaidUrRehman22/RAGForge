@@ -12,7 +12,7 @@ import orjson
 import structlog
 from minio import Minio
 from pydantic import BaseModel
-from sqlalchemy import Connection, Engine, create_engine, text
+from sqlalchemy import Connection, Engine, text
 
 from ragforge.config import Settings
 from ragforge.domain.contracts import NormalizationRecord, NormalizedDocument, QuarantineRecord
@@ -36,6 +36,7 @@ from ragforge.processing.stage import (
     succeed,
 )
 from ragforge.processing.validation import DEFAULT_RULES, RuleSet
+from ragforge.storage.database import make_engine
 from ragforge.storage.objects import (
     make_client,
     object_matches,
@@ -104,7 +105,7 @@ class NormalizationService:
     @classmethod
     def from_settings(cls, settings: Settings) -> "NormalizationService":
         return cls(
-            create_engine(settings.database_url, pool_pre_ping=True),
+            make_engine(settings),
             make_client(settings),
             settings,
         )
