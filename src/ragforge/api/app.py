@@ -126,6 +126,9 @@ class ReconcileRequest(BaseModel):
     abandoned_after_seconds: int | None = Field(
         default=None, ge=0, description="Defaults to RAGFORGE_ABANDONED_RUN_SECONDS"
     )
+    garbage_retention_seconds: int | None = Field(
+        default=None, ge=0, description="Defaults to RAGFORGE_GARBAGE_RETENTION_SECONDS"
+    )
 
 
 def create_app(
@@ -492,6 +495,7 @@ def create_app(
             repair=body.repair,
             checks=body.checks or CHECKS,
             abandoned_after_seconds=body.abandoned_after_seconds,
+            garbage_retention_seconds=body.garbage_retention_seconds,
             correlation_id=x_correlation_id,
         )
 

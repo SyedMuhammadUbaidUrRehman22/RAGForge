@@ -10,7 +10,10 @@ and, with `repair`, restores each store from authoritative state:
   from Bronze when the configuration still yields the recorded fingerprint;
 - lexical index sets whose postings vanished are rebuilt;
 - missing or mismatched points are re-indexed, and points of deleted documents,
-  superseded versions, or unknown chunk sets are deleted.
+  superseded versions, or unknown chunk sets are deleted;
+- garbage: embedding and lexical index sets of deleted documents or superseded
+  versions, unchanged for `garbage_retention_seconds`, are deleted, then the
+  vectors and lexical texts no remaining set references (ADR-015).
 
 Orphan objects and unknown collections are only reported. Each pass is one
 `reconciliation` run whose findings are stored in `reconciliation_reports`.
@@ -43,6 +46,7 @@ from ragforge.observability import (
 from ragforge.observability.tracing import span
 from ragforge.orchestration.pipeline import Services
 from ragforge.processing.stage import Outcome, is_transient, persistable_message, run_stage, succeed
+from ragforge.storage.garbage import GarbageCollector
 from ragforge.storage.objects import split_uri
 from ragforge.storage.runs import RunSubject
 
@@ -50,8 +54,9 @@ STAGE = "reconciliation"
 SCROLL_PAGE = 1024
 DELETE_BATCH = 1024
 ABANDONED_MESSAGE = "Run was abandoned while running; reconciliation marked it failed."
-Check = Literal["runs", "objects", "lexical", "vectors"]
-CHECKS: tuple[Check, ...] = ("runs", "objects", "lexical", "vectors")
+Check = Literal["runs", "objects", "lexical", "vectors", "garbage"]
+# Garbage last: stale points are purged before their embedding sets are collected.
+CHECKS: tuple[Check, ...] = ("runs", "objects", "lexical", "vectors", "garbage")
 FindingKind = Literal[
     "abandoned_run",
     "missing_object",
@@ -65,6 +70,10 @@ FindingKind = Literal[
     "stale_points",
     "unknown_points",
     "unknown_collection",
+    "inactive_embedding_set",
+    "inactive_lexical_index_set",
+    "unreferenced_vectors",
+    "unreferenced_lexical_texts",
 ]
 logger = structlog.get_logger()
 
@@ -124,6 +133,7 @@ class Reconciler:
         repair: bool = False,
         checks: Iterable[Check] = CHECKS,
         abandoned_after_seconds: int | None = None,
+        garbage_retention_seconds: int | None = None,
         correlation_id: UUID | None = None,
     ) -> ReconciliationReport:
         """Run the selected checks in order; with `repair`, repair what each finds.
@@ -139,6 +149,13 @@ class Reconciler:
             if abandoned_after_seconds is None
             else abandoned_after_seconds
         )
+        retention = (
+            self.settings.garbage_retention_seconds
+            if garbage_retention_seconds is None
+            else garbage_retention_seconds
+        )
+        if retention < 0:
+            raise ValueError("garbage_retention_seconds must be non-negative")
         findings: list[Finding] = []
 
         def attempt(run: UUID, attempt_id: UUID, started: float) -> Outcome:
@@ -148,7 +165,7 @@ class Reconciler:
                     f"reconciliation.{check}", {"ragforge.check": check, "ragforge.repair": repair}
                 ) as current:
                     found = repaired_here = 0
-                    for item in self._check(check, threshold, run):
+                    for item in self._check(check, threshold, retention, run):
                         finding = self._settle(item, repair)
                         findings.append(finding)
                         found += 1
@@ -241,7 +258,7 @@ class Reconciler:
         record_repair(finding.kind, True)
         return finding.model_copy(update={"repaired": True})
 
-    def _check(self, check: Check, threshold: int, run: UUID) -> Iterator[_Repair]:
+    def _check(self, check: Check, threshold: int, retention: int, run: UUID) -> Iterator[_Repair]:
         match check:
             case "runs":
                 yield from self._abandoned_runs(threshold, run)
@@ -251,6 +268,8 @@ class Reconciler:
                 yield from self._lexical()
             case "vectors":
                 yield from self._vectors()
+            case "garbage":
+                yield from self._garbage(retention)
 
     # Runs ---------------------------------------------------------------------------------
 
@@ -653,6 +672,71 @@ class Reconciler:
             ),
             action,
         )
+
+    # Garbage ------------------------------------------------------------------------------
+
+    def _garbage(self, retention: int) -> Iterator[_Repair]:
+        collector = GarbageCollector(self.engine, retention)
+        for embedding_set in collector.inactive_embedding_sets():
+            yield _Repair(
+                Finding(
+                    kind="inactive_embedding_set",
+                    subject_type="embedding_set",
+                    subject_id=str(embedding_set.embedding_set_id),
+                    document_id=embedding_set.document_id,
+                    detail=f"{embedding_set.vector_count} vectors under {embedding_set.model}; "
+                    + _inactive(embedding_set.document_deleted, embedding_set.idle_since),
+                    repairable=True,
+                ),
+                partial(collector.collect_embedding_set, embedding_set.embedding_set_id),
+            )
+        for index_set in collector.inactive_lexical_index_sets():
+            yield _Repair(
+                Finding(
+                    kind="inactive_lexical_index_set",
+                    subject_type="chunk_set",
+                    subject_id=str(index_set.chunk_set_id),
+                    document_id=index_set.document_id,
+                    detail=f"{index_set.chunk_count} chunks under {index_set.analyzer}; "
+                    + _inactive(index_set.document_deleted, index_set.idle_since),
+                    repairable=True,
+                ),
+                partial(
+                    collector.collect_lexical_index_set, index_set.chunk_set_id, index_set.analyzer
+                ),
+            )
+        # Counted after a repair pass collected the sets above, so their rows are included.
+        for vectors in collector.unreferenced_vectors():
+            yield _Repair(
+                Finding(
+                    kind="unreferenced_vectors",
+                    subject_type="embedding_model",
+                    subject_id=str(vectors.model_id),
+                    count=vectors.count,
+                    detail=f"{vectors.count} vectors under {vectors.model} are used by no "
+                    "retained embedding set",
+                    repairable=True,
+                ),
+                partial(collector.sweep_vectors, vectors.model_id),
+            )
+        for texts in collector.unreferenced_texts():
+            yield _Repair(
+                Finding(
+                    kind="unreferenced_lexical_texts",
+                    subject_type="analyzer",
+                    subject_id=texts.analyzer,
+                    count=texts.count,
+                    detail=f"{texts.count} chunk texts and their postings under {texts.analyzer} "
+                    "are used by no retained lexical index set",
+                    repairable=True,
+                ),
+                partial(collector.sweep_texts, texts.analyzer),
+            )
+
+
+def _inactive(document_deleted: bool, idle_since: datetime) -> str:
+    owner = "a deleted document" if document_deleted else "a superseded version"
+    return f"the set belongs to {owner} and is unchanged since {idle_since.isoformat()}"
 
 
 def _object_state(

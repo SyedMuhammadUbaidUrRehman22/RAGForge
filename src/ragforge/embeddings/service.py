@@ -58,6 +58,7 @@ from ragforge.processing.stage import (
 )
 from ragforge.processing.validation import RuleSet
 from ragforge.storage.database import make_engine
+from ragforge.storage.garbage import share_content
 from ragforge.storage.runs import RunSubject
 
 STAGE = "embedding"
@@ -311,10 +312,17 @@ class EmbeddingService:
                 text("SELECT pg_advisory_xact_lock(:key)"),
                 {"key": _advisory_key(plan.embedding_set_id)},
             )
+            share_content(connection)
             self._register(connection, plan)
             if not self._exists(connection, plan.embedding_set_id):
                 inserted = self._insert_vectors(connection, plan, run, new_vectors)
-                self._store(connection, plan, run, chunks, inserted)
+                stored = self._stored_digests(connection, plan, chunks)
+                restored = 0
+                if swept := {sha: cached[sha] for sha in cached.keys() - stored.keys()}:
+                    # Garbage collection removed these after they were read: store them again.
+                    restored = self._insert_vectors(connection, plan, run, swept)
+                    stored = self._stored_digests(connection, plan, chunks)
+                self._store(connection, plan, run, chunks, inserted + restored, stored)
                 outcome = "created"
             succeed(connection, run, attempt, started, outcome, byte_count)
         if outcome == "created":
@@ -481,24 +489,32 @@ class EmbeddingService:
         return len(rows.all())
 
     @staticmethod
+    def _stored_digests(
+        connection: Connection, plan: _Plan, chunks: tuple[Chunk, ...]
+    ) -> dict[str, str]:
+        """The vector SHA-256 stored for each chunk text that has a vector under the model."""
+
+        rows = connection.execute(
+            text(
+                "SELECT text_sha256, vector_sha256 FROM embedding_vectors "
+                "WHERE model_id = :model AND text_sha256 = ANY(CAST(:digests AS text[]))"
+            ),
+            {"model": plan.model_id, "digests": sorted({chunk.text_sha256 for chunk in chunks})},
+        )
+        return {row.text_sha256: row.vector_sha256 for row in rows}
+
+    @staticmethod
     def _store(
         connection: Connection,
         plan: _Plan,
         run: UUID,
         chunks: tuple[Chunk, ...],
         new_vector_count: int,
+        stored: dict[str, str],
     ) -> None:
         source = plan.source
         digests = sorted({chunk.text_sha256 for chunk in chunks})
         # The digest covers the vectors as stored, whichever writer stored them.
-        rows = connection.execute(
-            text(
-                "SELECT text_sha256, vector_sha256 FROM embedding_vectors "
-                "WHERE model_id = :model AND text_sha256 = ANY(CAST(:digests AS text[]))"
-            ),
-            {"model": plan.model_id, "digests": digests},
-        )
-        stored = {row.text_sha256: row.vector_sha256 for row in rows}
         if len(stored) != len(digests):
             raise ArtifactIntegrityError(
                 f"vectors of chunk set {source.chunk_set_id} are missing after insertion"

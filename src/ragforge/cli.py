@@ -362,14 +362,21 @@ def backfill(
 def reconcile(
     repair: Annotated[bool, typer.Option(help="Repair what is found; default reports")] = False,
     check: Annotated[
-        list[str] | None, typer.Option(help="runs, objects, lexical, vectors (repeatable)")
+        list[str] | None,
+        typer.Option(help="runs, objects, lexical, vectors, garbage (repeatable)"),
     ] = None,
     abandoned_after: Annotated[
         int | None, typer.Option(min=0, help="Seconds a running run may last")
     ] = None,
+    garbage_retention: Annotated[
+        int | None, typer.Option(min=0, help="Seconds an inactive set is kept before collection")
+    ] = None,
     correlation_id: UUID | None = None,
 ) -> None:
     """Compare metadata with objects, postings, and vectors; optionally repair drift.
+
+    The garbage check finds sets of deleted documents and superseded versions,
+    and the vectors and postings no retained set uses; repair deletes them.
 
     Prints the report as JSON. Exits 1 when findings remain unrepaired.
     """
@@ -389,6 +396,7 @@ def reconcile(
                 repair=repair,
                 checks=checks,
                 abandoned_after_seconds=abandoned_after,
+                garbage_retention_seconds=garbage_retention,
                 correlation_id=correlation,
             )
         finally:

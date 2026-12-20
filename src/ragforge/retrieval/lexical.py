@@ -14,7 +14,7 @@ corpus-relative. Each distinct query term counts once. Scores are summed with
 import math
 import time
 from collections import Counter
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Iterable, Sequence
 from dataclasses import dataclass
 from uuid import UUID, uuid5
 
@@ -29,6 +29,7 @@ from ragforge.processing.chunking.service import CHUNK_COLUMNS
 from ragforge.processing.stage import Checkpoint, Outcome, run_stage, succeed
 from ragforge.retrieval.analyzer import DEFAULT_ANALYZER, Analyzer
 from ragforge.storage.database import make_engine
+from ragforge.storage.garbage import share_content
 from ragforge.storage.runs import RunSubject
 
 STAGE = "lexical_indexing"
@@ -161,15 +162,7 @@ class LexicalIndexService:
         chunks = self._read_chunks(source)
         texts = {chunk.text_sha256: chunk.text for chunk in chunks}
         with self.engine.connect() as connection:
-            known = set(
-                connection.scalars(
-                    text(
-                        "SELECT text_sha256 FROM lexical_texts WHERE analyzer = :analyzer "
-                        "AND text_sha256 = ANY(CAST(:digests AS text[]))"
-                    ),
-                    {"analyzer": analyzer, "digests": sorted(texts)},
-                )
-            )
+            known = self._known(connection, analyzer, texts)
         analyzed = {
             sha: Counter(self.analyzer.terms(body))
             for sha, body in sorted(texts.items())
@@ -182,7 +175,12 @@ class LexicalIndexService:
                 text("SELECT pg_advisory_xact_lock(:key)"),
                 {"key": int.from_bytes(lock.bytes[:8], signed=True)},
             )
+            share_content(connection)
             if not self._indexed(source.chunk_set_id, connection):
+                # Garbage collection may have removed known texts since they were read.
+                if known:
+                    for sha in sorted(known - self._known(connection, analyzer, known)):
+                        analyzed[sha] = Counter(self.analyzer.terms(texts[sha]))
                 added = self._insert_texts(connection, analyzer, run, analyzed)
                 connection.execute(
                     text(
@@ -203,6 +201,20 @@ class LexicalIndexService:
             byte_count = sum(len(body.encode()) for body in texts.values())
             succeed(connection, run, attempt, started, outcome, byte_count)
         return outcome
+
+    @staticmethod
+    def _known(connection: Connection, analyzer: str, digests: Iterable[str]) -> set[str]:
+        """The texts among `digests` that already have postings under `analyzer`."""
+
+        return set(
+            connection.scalars(
+                text(
+                    "SELECT text_sha256 FROM lexical_texts WHERE analyzer = :analyzer "
+                    "AND text_sha256 = ANY(CAST(:digests AS text[]))"
+                ),
+                {"analyzer": analyzer, "digests": sorted(digests)},
+            )
+        )
 
     def _indexed(self, chunk_set: UUID, connection: Connection | None = None) -> bool:
         query = text(

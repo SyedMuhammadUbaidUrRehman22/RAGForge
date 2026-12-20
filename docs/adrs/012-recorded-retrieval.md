@@ -49,7 +49,8 @@ text is analyzed once. There is no extra service to run. The costs:
 
 - BM25 latency grows with the postings fetched for common terms.
 - The Qdrant filter grows with the number of documents.
-- Postings are not garbage-collected.
+- Postings that only inactive versions use stay until garbage collection deletes
+  them after a retention period (ADR-015).
 
 When the corpus outgrows PostgreSQL, the analyzer and fingerprint contract stay
 as they are: an OpenSearch-backed lexical retriever becomes another registered

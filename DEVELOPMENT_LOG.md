@@ -664,3 +664,64 @@ Known limitations:
 - The PostgreSQL indexes `pipeline_runs (status, stage)` and
   `stage_attempts (stage, status)` would speed the state queries on large
   histories. No migration adds them yet.
+
+## 2026-12-20 - Garbage collection of vectors and postings
+
+Problem: vectors (`embedding_vectors`) and lexical postings were never deleted.
+Every superseded version and deleted document kept its embedding set, lexical
+index set, vectors, and postings, so storage grew without bound.
+
+Implemented (ADR-015):
+
+- `ragforge.storage.garbage.GarbageCollector`. It deletes the embedding and
+  lexical index sets of deleted documents and superseded versions, once
+  unchanged for `RAGFORGE_GARBAGE_RETENTION_SECONDS` (default 7 days), with their
+  lineage edges. It then sweeps, one page of 1,000 keys per transaction, the
+  vectors and lexical texts that no remaining set uses. Postings go with their
+  text.
+- A `garbage` reconciliation check, last in `CHECKS`, with the findings
+  `inactive_embedding_set`, `inactive_lexical_index_set`,
+  `unreferenced_vectors`, and `unreferenced_lexical_texts`. A report counts what
+  a repair would delete. The nightly `reconciliation_schedule` repairs, so it is
+  the periodic collection. The window can be overridden with
+  `--garbage-retention`, or with `garbage_retention_seconds` in the API body or
+  the Dagster op config.
+- Concurrency:
+  - A set is deleted under `FOR SHARE` on its document row, after rechecking
+    that it is still collectable.
+  - Sweeps take an advisory lock exclusively. Embedding and lexical indexing
+    take it shared in their write transaction, and store again any cached
+    vector or text a sweep removed after they read it. Before this change, such
+    a race failed the embedding with `ArtifactIntegrityError`, and silently gave
+    a lexical index set missing postings.
+- Migration 0008: `ix_lexical_postings_text` on
+  `lexical_postings (analyzer, text_sha256)`, for the cascade from
+  `lexical_texts`.
+
+Verified locally on 2026-12-20:
+
+- Ruff format and check passed, and strict mypy passed on 62 source files.
+- 210 unit tests (3 new) and 83 integration tests (5 new) passed. The new
+  integration tests cover:
+  - a superseded version and a deleted document are reported, then collected
+  - text shared with a live copy survives the sweep
+  - stale points are purged and every check is clean afterwards
+  - restoring the version re-embeds only the swept texts
+  - a version made current again is not collected
+  - the API and CLI options work
+  - writers restore rows swept between their read and their write
+  - the lock modes exclude each other
+  - migration 0008 downgrades and reapplies
+- With the restore in either writer disabled, the race test fails.
+- On 400k synthetic postings in a scratch schema (since dropped), sweeping
+  4,000 texts took 0.4 s with the new index and 90.5 s without it. The sweep
+  page uses the primary-key index.
+
+Remote CI has not yet run these changes.
+
+Known limitations:
+
+- Sets under older normalization or chunking configurations of a current
+  version, and under other models, are kept. They are current by the definition
+  reconciliation uses.
+- Chunk sets, chunks, and Bronze and Silver objects are never collected.

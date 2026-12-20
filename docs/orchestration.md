@@ -215,13 +215,15 @@ with its history.
 ## Reconciliation
 
 PostgreSQL is authoritative (ADR-001). Reconciliation compares it with MinIO,
-the lexical index, and Qdrant. By default it only reports; with `repair` it
-repairs and records the result.
+the lexical index, and Qdrant, and finds derived rows that no current version
+uses. By default it only reports; with `repair` it repairs and records the
+result.
 
 ```powershell
 uv run ragforge reconcile
 uv run ragforge reconcile --repair
 uv run ragforge reconcile --repair --check vectors --check objects
+uv run ragforge reconcile --repair --check garbage --garbage-retention 0
 curl.exe -X POST http://127.0.0.1:8000/reconciliation -H "Content-Type: application/json" -d '{\"repair\": true}'
 curl.exe http://127.0.0.1:8000/reconciliation/reports
 ```
@@ -243,10 +245,37 @@ findings remain.
 | `vectors` | `stale_points`: chunk set of a deleted document or superseded version | delete them and forget the lineage edge, so a version made current again is re-indexed |
 | `vectors` | `unknown_points`: chunk set unknown to PostgreSQL | delete them |
 | `vectors` | `unknown_collection`: prefixed collection without a registered model | report only |
+| `garbage` | `inactive_embedding_set`, `inactive_lexical_index_set`: set of a deleted document or superseded version, unchanged for `RAGFORGE_GARBAGE_RETENTION_SECONDS` (7 days) | delete the set and its lineage edges, unless its version became current again |
+| `garbage` | `unreferenced_vectors` (per model), `unreferenced_lexical_texts` (per analyzer): rows no retained set uses | delete them, page by page; postings go with their text |
 
 The expected points are the embedding sets of active current versions that have
 the `vector_collection` lineage edge. A current chunk set with points but no
 edge yet is being indexed right now, so its points are left alone.
+
+### Garbage collection
+
+Vectors and lexical texts are shared by every set whose chunks contain the same
+text (ADR-011, ADR-012), so they are deleted only once no set uses them. The
+`garbage` check runs last and does two things (ADR-015):
+
+1. It deletes the embedding sets and lexical index sets of deleted documents and
+   superseded versions, once neither the document nor the set has changed for
+   the retention period. A version restored within the window keeps its sets. A
+   version restored after it is rebuilt by the pipeline, and only texts that no
+   retained set shares are embedded and analyzed again.
+2. It sweeps the vectors and lexical texts that no remaining set uses.
+
+A report counts the rows that collecting the inactive sets and sweeping would
+delete. The nightly `reconciliation_schedule` repairs, so collection happens
+every night. Override the window per pass with `--garbage-retention`, or with
+`garbage_retention_seconds` in the API body or the Dagster op config. With `0`,
+every inactive set is collected at once.
+
+Collection is safe while the pipeline runs. A set is deleted under a share lock
+on its document row, so a version cannot become current again halfway through
+the deletion. A sweep holds an advisory lock that every set-writing transaction
+holds shared. A writer stores again any cached vector or text that a sweep
+removed after it was read.
 
 Repairs are idempotent, so a repeated or retried pass converges. Transient
 errors during a repair fail the pass, and the stage retries it. Other repair
@@ -260,8 +289,9 @@ errors are recorded on the finding as `repair_error`.
 | Permanent error | Run and attempt recorded `failed`; Dagster step fails without retry; listed by `/pipeline/failures` |
 | Process killed mid-run | Run stays `running` until reconciliation marks it `AbandonedRun`; replaying the partition redoes the stage, because its checkpoint is still pending |
 | Replay or backfill of finished work | Checkpoints report `unchanged`; no runs, no object reads |
-| Document deleted | Ingestion asset skips it; downstream assets are skipped; reconciliation purges its points |
-| New version ingested | Sensor requests a run; old version's points become `stale_points` until reconciliation |
+| Document deleted | Ingestion asset skips it; downstream assets are skipped; reconciliation purges its points, and after the retention period its sets, vectors, and postings |
+| New version ingested | Sensor requests a run; old version's points become `stale_points` until reconciliation; its sets are garbage after the retention period |
+| Collected version made current again | The pipeline rebuilds its lexical index and embedding sets, reusing every vector and text still stored |
 | Qdrant collection dropped | Reconciliation (or `ragforge index --force`) rebuilds it from PostgreSQL |
 | Silver object lost | Reconciliation regenerates it byte-identically from Bronze |
 | Bronze object lost, source gone | Reported as not repairable; Bronze is the system of record |
@@ -290,3 +320,7 @@ Besides the per-stage metrics, which also count `reconciliation` runs:
 - The Dagster deployment is local (`dagster dev`). A production instance needs
   its own `DAGSTER_HOME`, run storage, and daemon.
 - Orphan objects and unknown collections are reported, never deleted.
+- Garbage collection treats every chunk set of a current version as current, so
+  sets under older normalization or chunking configurations of a current
+  version, and sets under other models, are kept. Chunk sets, chunks, and Silver
+  and Bronze objects are never collected.

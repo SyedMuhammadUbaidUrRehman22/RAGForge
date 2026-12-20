@@ -154,6 +154,15 @@ def test_operation_jobs_retry_transient_failures_but_not_bad_config() -> None:
     )
     assert result.success and len(flaky.calls) == 2
     assert flaky.calls[1]["correlation_id"] == UUID(result.run_id)
+    assert flaky.calls[1]["checks"][-1] == "garbage"
+    assert flaky.calls[1]["garbage_retention_seconds"] is None
+
+    collected = reconciliation.execute_in_process(
+        run_config={"ops": {"reconcile": {"config": {"garbage_retention_seconds": 0}}}},
+        resources=resources,
+        instance=dg.DagsterInstance.ephemeral(),
+    )
+    assert collected.success and flaky.calls[2]["garbage_retention_seconds"] == 0
 
     refused = reconciliation.execute_in_process(
         run_config={"ops": {"reconcile": {"config": {"checks": ["magic"]}}}},
@@ -161,7 +170,7 @@ def test_operation_jobs_retry_transient_failures_but_not_bad_config() -> None:
         instance=dg.DagsterInstance.ephemeral(),
         raise_on_error=False,
     )
-    assert not refused.success and len(flaky.calls) == 2
+    assert not refused.success and len(flaky.calls) == 3
 
 
 @dataclass

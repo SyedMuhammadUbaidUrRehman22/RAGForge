@@ -159,8 +159,12 @@ Metrics: `ragforge_stage_runs_total{stage="embedding"|"indexing", status}`,
   reconciliation pass with repair purges them ([orchestration.md](orchestration.md)).
   Embedding and indexing refuse deleted documents. Retrieval excludes them by filtering on
   the corpus's chunk sets (see [retrieval.md](retrieval.md)).
-- Vectors in `embedding_vectors` are never garbage-collected. They are shared,
-  so deleting a chunk set leaves them in place.
+- Vectors are shared, so they are deleted only once no embedding set uses them.
+  The reconciliation `garbage` check deletes the embedding sets of deleted
+  documents and superseded versions after `RAGFORGE_GARBAGE_RETENTION_SECONDS`
+  (7 days), then sweeps the vectors no remaining set uses
+  ([orchestration.md](orchestration.md), ADR-015). A version made current after
+  that is embedded again. Only texts that no retained set shares are generated.
 - Semantic chunking is still deferred. With `hashing@1` it would measure lexical
   overlap, not meaning.
 - Orchestration (M6) embeds with the configured or selected model only; other

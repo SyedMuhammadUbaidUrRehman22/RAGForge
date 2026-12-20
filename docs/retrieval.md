@@ -192,4 +192,7 @@ What the results show:
   `terms@2` would be a new analyzer version with parallel postings.
 - Cross-encoder rerankers and real embedding models are unverified against real
   weights.
-- Postings and lexical texts are never garbage-collected, like vectors.
+- Postings and lexical texts are garbage-collected like vectors: lexical index
+  sets of deleted documents and superseded versions go after the retention
+  period, and then any text no remaining set uses goes too, with its postings
+  (ADR-015).

@@ -360,10 +360,12 @@ def process_day(context: dg.OpExecutionContext) -> None:
         "repair": dg.Field(bool, default_value=False),
         "checks": dg.Field([str], default_value=list(CHECKS)),
         "abandoned_after_seconds": dg.Field(dg.Noneable(int), default_value=None),
+        "garbage_retention_seconds": dg.Field(dg.Noneable(int), default_value=None),
     },
 )
 def reconcile(context: dg.OpExecutionContext) -> None:
-    """Compare metadata with objects, postings, and vectors; optionally repair."""
+    """Compare metadata with objects, postings, and vectors, and find garbage; optionally
+    repair and collect."""
 
     config = context.op_config
     unknown = set(config["checks"]) - set(CHECKS)
@@ -374,6 +376,7 @@ def reconcile(context: dg.OpExecutionContext) -> None:
             repair=config["repair"],
             checks=cast(list[Check], config["checks"]),
             abandoned_after_seconds=config["abandoned_after_seconds"],
+            garbage_retention_seconds=config["garbage_retention_seconds"],
             correlation_id=correlation,
         )
     kinds = sorted({finding.kind for finding in report.findings})
@@ -417,7 +420,8 @@ def operation_jobs(policy: dg.RetryPolicy | None) -> list[dg.JobDefinition]:
     @dg.job(
         name="reconciliation_job",
         op_retry_policy=policy,
-        description="Find and optionally repair metadata, object, and index divergence.",
+        description="Find and optionally repair metadata, object, and index divergence, "
+        "and collect vectors and postings no current version uses.",
     )
     def reconciliation_job() -> None:
         reconcile()
@@ -557,7 +561,8 @@ def document_sensor(
 def schedules(
     backfill: dg.JobDefinition, reconciliation: dg.JobDefinition
 ) -> list[dg.ScheduleDefinition]:
-    """Daily backfill of the previous day, nightly repair, and weekly evaluation."""
+    """Daily backfill of the previous day, nightly repair and garbage collection, and weekly
+    evaluation."""
 
     daily = dg.build_schedule_from_partitioned_job(
         backfill, hour_of_day=1, name="daily_documents_schedule"

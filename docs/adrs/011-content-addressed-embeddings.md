@@ -46,8 +46,9 @@ Unchanged text is never embedded twice for a model, across versions, documents,
 and chunking configurations. A new model or rule set creates parallel embedding
 sets and leaves old vectors intact, which is what embedding migration (M10)
 needs. Qdrant can be dropped and rebuilt from PostgreSQL. Vectors in
-PostgreSQL cost about 1.5 KiB per distinct text at 384 dimensions and are not
-garbage-collected; analytical copies move to Iceberg in M9. If two writers
+PostgreSQL cost about 1.5 KiB per distinct text at 384 dimensions. Analytical
+copies move to Iceberg in M9. Vectors that only inactive versions use are
+garbage-collected after a retention period (ADR-015). If two writers
 race to insert the same new vector, the first one stored wins, and set digests
 always describe the stored vector. Deleted documents' points remain in Qdrant
 until reconciliation removes them (M6, ADR-013).

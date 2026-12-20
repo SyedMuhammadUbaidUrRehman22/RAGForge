@@ -203,7 +203,9 @@ inputs whose latest run failed, with attempt counts and first and last failure
 times. Reconciliation compares PostgreSQL with MinIO, the lexical index, and
 Qdrant, reports drift, and with `--repair` rebuilds what is derived: missing,
 altered, or stale points, a dropped collection, lost Silver artifacts, missing
-postings, and runs abandoned by a crash. See
+postings, and runs abandoned by a crash. Its `garbage` check deletes the sets,
+vectors, and postings that only deleted documents and superseded versions use,
+after a 7-day retention period ([ADR-015](docs/adrs/015-garbage-collection.md)). See
 [docs/orchestration.md](docs/orchestration.md) and
 [ADR-013](docs/adrs/013-checkpointed-orchestration.md).
 

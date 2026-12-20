@@ -140,7 +140,9 @@ They cover work done by any process (API, CLI, or Dagster):
 | `ragforge_stored_records{kind}`, `ragforge_storage_bytes{layer}` | storage growth per artifact kind and per layer (bronze, silver, gold, vectors) |
 | `ragforge_state_scrape_success`, `ragforge_state_scrape_duration_seconds` | whether the state queries succeeded, and how long they took |
 
-The counts come from rows that are never deleted, so they behave as counters.
+The `_total` counts come from rows that are never deleted, so they behave as
+counters. `ragforge_stored_records` and `ragforge_storage_bytes` are gauges: they
+fall when garbage collection deletes sets, vectors, and lexical texts.
 The queries run in one read-only transaction with a statement timeout, and their
 results are cached for 5 s. The storage totals, which scan `chunks`, are cached
 for 60 s. When PostgreSQL is unreachable, the collector reports

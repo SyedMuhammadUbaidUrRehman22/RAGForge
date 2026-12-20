@@ -80,6 +80,12 @@ class Settings(BaseSettings):
     abandoned_run_seconds: int = Field(
         default=6 * 3600, ge=60, description="A run still 'running' after this long is abandoned"
     )
+    garbage_retention_seconds: int = Field(
+        default=7 * 86400,
+        ge=0,
+        description="Embedding and lexical index sets of deleted documents and superseded "
+        "versions are garbage-collected once unchanged for this long",
+    )
     orchestration_max_retries: int = Field(
         default=2, ge=0, le=10, description="Dagster step retries after a stage's own attempts"
     )
