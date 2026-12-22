@@ -9,6 +9,11 @@ old one remain valid and addressable.
 - `hashing@1`: a dependency-free, deterministic feature-hashing model. It needs
   no download, so tests and CI run the whole pipeline; its vectors capture
   lexical overlap only.
+- `subword-hashing@1`: a second one, with twice the dimensions, that discounts stop
+  words and adds character trigrams. It is a real candidate for a model migration
+  that needs no download either. It is not `hashing@2`, because a selector without a
+  version means the latest one: registering a new version would switch every
+  deployment that is configured with `hashing`, without any evaluation.
 - Sentence Transformers models are declared in settings with a pinned revision
   and load lazily, from the optional `ml` extra, on first use.
 """
@@ -27,6 +32,13 @@ from ragforge.processing.chunking.tokenizers import DEFAULT_TOKENIZER, Tokenizer
 
 Distance = Literal["cosine", "dot", "euclid"]
 DEFAULT_HASHING_DIMENSION = 384
+SUBWORD_HASHING_DIMENSION = 768
+_STOP_WORDS = (
+    "a an and are as at be but by can do does for from had has have how if in into is it its "
+    "no not of on or that the their then there these they this to was were what when where "
+    "which while who why will with would"
+)
+STOP_WORDS = frozenset(_STOP_WORDS.split())
 
 
 class EmbeddingModel(ABC):
@@ -96,6 +108,31 @@ class EmbeddingModel(ABC):
         }
 
 
+FeatureGroup = tuple[str, Counter[str], float]
+"""A prefix that keeps groups apart, how often each feature occurs, and the group's weight."""
+
+
+def _hashed(groups: Sequence[FeatureGroup], dimension: int, person: bytes) -> list[float]:
+    """Add `weight * sqrt(count)` of every feature to a signed bucket, then L2-normalize.
+
+    Only correctly rounded IEEE operations are used, in a fixed order, so the vector is
+    bit-identical on every platform.
+    """
+
+    vector = [0.0] * dimension
+    for prefix, counts, weight in groups:
+        for feature, count in sorted(counts.items()):
+            key = int.from_bytes(
+                hashlib.blake2b(
+                    f"{prefix}:{feature}".encode(), digest_size=8, person=person
+                ).digest()
+            )
+            sign = -1.0 if key >> 63 else 1.0
+            vector[key % dimension] += sign * weight * math.sqrt(count)
+    length = math.sqrt(sum(value * value for value in vector))
+    return vector if length == 0.0 else [value / length for value in vector]
+
+
 class HashingEmbedder(EmbeddingModel):
     """`hashing@1`: signed feature hashing of case-folded word unigrams and bigrams.
 
@@ -153,20 +190,91 @@ class HashingEmbedder(EmbeddingModel):
         tokens = [text[s:e].casefold() for s, e in zip(spans.starts, spans.ends, strict=True)]
         unigrams = Counter(tokens)
         bigrams = Counter(f"{a} {b}" for a, b in zip(tokens, tokens[1:], strict=False))
-        vector = [0.0] * self._dimension
-        for prefix, counts, weight in (("u", unigrams, 1.0), ("b", bigrams, self.BIGRAM_WEIGHT)):
-            for feature, count in sorted(counts.items()):
-                key = int.from_bytes(
-                    hashlib.blake2b(
-                        f"{prefix}:{feature}".encode(), digest_size=8, person=self._PERSON
-                    ).digest()
-                )
-                sign = -1.0 if key >> 63 else 1.0
-                vector[key % self._dimension] += sign * weight * math.sqrt(count)
-        length = math.sqrt(sum(value * value for value in vector))
-        if length == 0.0:
-            return vector
-        return [value / length for value in vector]
+        return _hashed(
+            (("u", unigrams, 1.0), ("b", bigrams, self.BIGRAM_WEIGHT)),
+            self._dimension,
+            self._PERSON,
+        )
+
+
+class SubwordHashingEmbedder(EmbeddingModel):
+    """`subword-hashing@1`: feature hashing of content words, their pairs, and their trigrams.
+
+    Trigrams of `<word>` let inflected forms (`retry`, `retried`) share features. Stop words
+    and tokens without a letter or digit keep a small weight, so a chunk made of nothing else
+    still has a vector.
+    """
+
+    provider = "ragforge"
+    description = "Deterministic feature hashing of words, pairs, and trigrams; no download"
+    WORD_WEIGHT: ClassVar[float] = 1.0
+    COMMON_WEIGHT: ClassVar[float] = 0.1
+    BIGRAM_WEIGHT: ClassVar[float] = 0.25
+    TRIGRAM_WEIGHT: ClassVar[float] = 0.35
+    _PERSON: ClassVar[bytes] = b"ragforge-subw@1"
+
+    def __init__(self, tokenizer: Tokenizer = DEFAULT_TOKENIZER) -> None:
+        self.name = "subword-hashing"
+        self.version = 1
+        self._tokenizer = tokenizer
+
+    @property
+    def model_name(self) -> str:
+        return "subword-feature-hashing"
+
+    @property
+    def dimension(self) -> int:
+        return SUBWORD_HASHING_DIMENSION
+
+    @property
+    def normalized(self) -> bool:
+        return True
+
+    @property
+    def max_input_tokens(self) -> int | None:
+        return None
+
+    def parameters(self) -> dict[str, JsonValue]:
+        return {
+            "tokenizer": self._tokenizer.tokenizer_version,
+            "word_weight": self.WORD_WEIGHT,
+            "common_weight": self.COMMON_WEIGHT,
+            "bigram_weight": self.BIGRAM_WEIGHT,
+            "trigram_weight": self.TRIGRAM_WEIGHT,
+            "stop_words_sha256": hashlib.sha256(" ".join(sorted(STOP_WORDS)).encode()).hexdigest(),
+        }
+
+    def count_tokens(self, text: str) -> int:
+        return self._tokenizer.count(text)
+
+    def embed_documents(self, texts: Sequence[str]) -> list[list[float]]:
+        return [self._embed(text) for text in texts]
+
+    def embed_query(self, text: str) -> list[float]:
+        return self._embed(text)
+
+    def _embed(self, text: str) -> list[float]:
+        spans = self._tokenizer.tokenize(text)
+        content: list[str] = []
+        common: list[str] = []
+        for start, end in zip(spans.starts, spans.ends, strict=True):
+            token = text[start:end].casefold()
+            informative = token not in STOP_WORDS and any(c.isalnum() for c in token)
+            (content if informative else common).append(token)
+        trigrams = Counter(
+            f"<{token}>"[at : at + 3] for token in content for at in range(len(token))
+        )
+        bigrams = Counter(f"{a} {b}" for a, b in zip(content, content[1:], strict=False))
+        return _hashed(
+            (
+                ("w", Counter(content), self.WORD_WEIGHT),
+                ("c", Counter(common), self.COMMON_WEIGHT),
+                ("b", bigrams, self.BIGRAM_WEIGHT),
+                ("t", trigrams, self.TRIGRAM_WEIGHT),
+            ),
+            SUBWORD_HASHING_DIMENSION,
+            self._PERSON,
+        )
 
 
 Loader = Callable[[SentenceTransformerSpec], Any]
@@ -307,7 +415,13 @@ class EmbedderRegistry:
             raise ValueError(f"unknown embedding model {selector}")
         return model
 
-    def describe(self) -> list[EmbedderInfo]:
+    def models(self) -> list[EmbeddingModel]:
+        return [model for _, model in sorted(self._models.items())]
+
+    def describe(self, default: str | None = None) -> list[EmbedderInfo]:
+        """Every registered model; `default` overrides which one is marked as the default."""
+
+        default = default or self._default
         return [
             EmbedderInfo(
                 model=key,
@@ -318,7 +432,7 @@ class EmbedderRegistry:
                 revision=model.revision,
                 dimension=model.dimension,
                 max_input_tokens=model.max_input_tokens,
-                default=key == self._default,
+                default=key == default,
                 description=model.description,
             )
             for key, model in sorted(self._models.items())
@@ -326,10 +440,15 @@ class EmbedderRegistry:
 
 
 def default_registry(settings: Settings | None = None) -> EmbedderRegistry:
-    """`hashing@1` plus every Sentence Transformers model declared in settings."""
+    """The built-in models plus every Sentence Transformers model declared in settings.
+
+    Its default is the configured one. Once a model has been promoted, PostgreSQL decides
+    instead: services resolve a missing selector with `embeddings.serving`.
+    """
 
     registry = EmbedderRegistry()
     registry.register(HashingEmbedder(), default=True)
+    registry.register(SubwordHashingEmbedder())
     if settings is not None:
         for spec in settings.sentence_transformer_models:
             registry.register(

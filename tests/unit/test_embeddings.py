@@ -24,6 +24,7 @@ from ragforge.embeddings import (
     EmbeddingInput,
     HashingEmbedder,
     SentenceTransformerEmbedder,
+    SubwordHashingEmbedder,
     default_registry,
     embedding_configuration,
     model_fingerprint,
@@ -99,6 +100,48 @@ def test_hashing_configuration_and_dimension_bounds() -> None:
     for dimension in (4, 5000):
         with pytest.raises(ValueError, match="dimension"):
             HashingEmbedder(dimension=dimension)
+
+
+# subword-hashing@1 -----------------------------------------------------------
+
+
+def test_subword_vectors_are_deterministic_unit_length_and_pinned() -> None:
+    model = SubwordHashingEmbedder()
+    text = "Ingestion is idempotent. Re-running a job never duplicates data."
+    first = model.embed_documents([text])[0]
+    assert first == SubwordHashingEmbedder().embed_query(text)
+    assert len(first) == 768 and math.isclose(vectors.norm(first), 1.0, rel_tol=1e-12)
+    assert vectors.digest(vectors.pack(first)) == (
+        "f8edee3d453327d9aed29ca18778c7e05f53014359609b8c7b81a2dd523be88f"
+    )
+
+
+def test_subword_vectors_relate_inflections_and_discount_common_words() -> None:
+    new, old = SubwordHashingEmbedder(), HashingEmbedder()
+    query, inflected = "retry failure", "Failures were retried."
+    assert cosine(new.embed_query(query), new.embed_query(inflected)) > 0.2
+    assert abs(cosine(old.embed_query(query), old.embed_query(inflected))) < 0.05
+    # Two texts that share nothing but function words are hardly related any more.
+    one, other = "what is the name of the bucket", "what is the size of the window"
+    assert cosine(new.embed_query(one), new.embed_query(other)) < 0.1
+    assert cosine(old.embed_query(one), old.embed_query(other)) > 0.5
+
+
+def test_subword_vectors_exist_for_text_without_content_words() -> None:
+    model = SubwordHashingEmbedder()
+    for text in ("the of and", "--- *** |", "a", "数据"):
+        assert math.isclose(vectors.norm(model.embed_query(text)), 1.0, rel_tol=1e-9), text
+    assert model.max_input_tokens is None and model.count_tokens("Hello, world") == 3
+
+
+def test_the_built_in_models_never_share_an_identity() -> None:
+    new, old = SubwordHashingEmbedder(), HashingEmbedder()
+    assert model_fingerprint(new) != model_fingerprint(old)
+    # A bare name means its latest version, so a new version of `hashing` would switch every
+    # deployment configured with it, without an evaluation.
+    registry = default_registry(Settings(_env_file=None))
+    assert registry.resolve("hashing").model == "hashing@1"
+    assert registry.resolve(None).model == "hashing@1"
 
 
 # vector format ---------------------------------------------------------------
@@ -258,6 +301,7 @@ def test_registry_resolves_versions_defaults_and_settings_models() -> None:
     assert [(i.model, i.default, i.revision) for i in configured.describe()] == [
         ("e5-small-v2@1", True, SPEC.revision),
         ("hashing@1", False, None),
+        ("subword-hashing@1", False, None),
     ]
     with pytest.raises(ValueError, match="unknown embedding model"):
         default_registry(Settings(default_embedding_model="missing"))

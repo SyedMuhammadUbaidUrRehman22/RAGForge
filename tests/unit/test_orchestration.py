@@ -12,7 +12,9 @@ from uuid import UUID, uuid4
 import pytest
 
 from ragforge.config import Settings
+from ragforge.domain.errors import ConflictError
 from ragforge.ingestion.service import local_source
+from ragforge.orchestration.model_migration import BuildFailure, BuildReport, CoverageSummary
 from ragforge.orchestration.pipeline import (
     STAGES,
     DocumentChange,
@@ -184,7 +186,7 @@ class _FlakyReconciler:
 
 
 def test_operation_jobs_retry_transient_failures_but_not_bad_config() -> None:
-    _, reconciliation, _ = definitions.operation_jobs(dg.RetryPolicy(max_retries=1))
+    _, reconciliation, _, _ = definitions.operation_jobs(dg.RetryPolicy(max_retries=1))
     flaky = _FlakyReconciler()
     resources = {definitions.RESOURCE: SimpleNamespace(reconciler=flaky)}
 
@@ -210,6 +212,56 @@ def test_operation_jobs_retry_transient_failures_but_not_bad_config() -> None:
         raise_on_error=False,
     )
     assert not refused.success and len(flaky.calls) == 3
+
+
+class _Migrations:
+    """An open migration whose first build fails for one document."""
+
+    def __init__(self, is_open: bool = True) -> None:
+        self.is_open = is_open
+        self.calls: list[dict[str, Any]] = []
+
+    def open_migration(self) -> UUID:
+        if not self.is_open:
+            raise ConflictError("no model migration is open; start one first")
+        return UUID(int=1)
+
+    def build(self, migration: UUID, **arguments: Any) -> BuildReport:
+        self.calls.append({"migration": migration, **arguments})
+        failed = len(self.calls) == 1
+        failure = BuildFailure(document_id=uuid4(), chunk_set_id=uuid4(), error_type="Timeout")
+        return BuildReport(
+            model="new@1",
+            built=1,
+            failures=[failure] if failed else [],
+            coverage=CoverageSummary(
+                model="new@1", chunk_sets=2, indexed=1, quarantined=0, pending=int(failed)
+            ),
+        )
+
+
+def test_the_migration_job_builds_the_open_migration_and_retries_failed_documents() -> None:
+    *_, job = definitions.operation_jobs(dg.RetryPolicy(max_retries=1))
+    migrations = _Migrations()
+    result = job.execute_in_process(
+        run_config={"ops": {"build_candidate": {"config": {"limit": 5}}}},
+        resources={definitions.RESOURCE: SimpleNamespace(migrations=migrations)},
+        instance=dg.DagsterInstance.ephemeral(),
+    )
+    assert result.success and len(migrations.calls) == 2
+    assert migrations.calls[1] == {
+        "migration": UUID(int=1),
+        "limit": 5,
+        "correlation_id": UUID(result.run_id),
+    }
+
+    nothing_open = _Migrations(is_open=False)
+    refused = job.execute_in_process(
+        resources={definitions.RESOURCE: SimpleNamespace(migrations=nothing_open)},
+        instance=dg.DagsterInstance.ephemeral(),
+        raise_on_error=False,
+    )
+    assert not refused.success and nothing_open.calls == []
 
 
 @dataclass

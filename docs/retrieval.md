@@ -37,7 +37,8 @@ A `RetrievalRequest` has these fields:
 - `query`: 1 to 4096 characters
 - `limit`: 1 to 100, default 10
 - `method`: `bm25`, `vector`, or `hybrid` (the default)
-- `reranker` and `model` (optional)
+- `reranker` (optional)
+- `model`: defaults to the serving model ([model-migration.md](model-migration.md))
 - `chunking_fingerprint`: defaults to the default chunking configuration
 - `filters`: only `document_ids`, a non-empty list of UUIDs
 

@@ -388,22 +388,7 @@ class NormalizationService:
             self.objects, record.storage_uri, record.artifact_bytes, record.artifact_sha256
         ):
             return False
-        target = self._target(record.document_id, record.version_id)
-        parser = self.registry.resolve(target.provenance.mime_type, record.parser_version)
-        if normalization_fingerprint(parser, self.rules) != record.fingerprint:
-            raise ConflictError(
-                f"normalization {normalization} was made under a configuration this service "
-                "no longer has; normalize the version again instead"
-            )
-        data = read_verified(
-            self.objects, target.storage_uri, target.provenance.content_sha256, target.size_bytes
-        )
-        result = normalize_document(data, target.provenance, parser, self.rules)
-        artifact = b"" if isinstance(result, Rejection) else serialize_artifact(result)
-        if hashlib.sha256(artifact).hexdigest() != record.artifact_sha256:
-            raise ArtifactIntegrityError(
-                f"regenerated artifact of normalization {normalization} does not match its record"
-            )
+        artifact = self.regenerate(record)
         return restore_object(
             self.objects,
             record.storage_uri,
@@ -412,6 +397,32 @@ class NormalizationService:
             record.artifact_sha256,
             "application/json",
         )
+
+    def regenerate(self, record: NormalizationRecord) -> bytes:
+        """Parse the original Bronze bytes again and prove they yield the recorded artifact.
+
+        ConflictError when the parser or rules that made it are gone, ArtifactIntegrityError
+        when the bytes or the result differ from what was recorded.
+        """
+
+        target = self._target(record.document_id, record.version_id)
+        parser = self.registry.resolve(target.provenance.mime_type, record.parser_version)
+        if normalization_fingerprint(parser, self.rules) != record.fingerprint:
+            raise ConflictError(
+                f"normalization {record.normalization_id} was made under a configuration this "
+                "service no longer has; normalize the version again instead"
+            )
+        data = read_verified(
+            self.objects, target.storage_uri, target.provenance.content_sha256, target.size_bytes
+        )
+        result = normalize_document(data, target.provenance, parser, self.rules)
+        artifact = b"" if isinstance(result, Rejection) else serialize_artifact(result)
+        if hashlib.sha256(artifact).hexdigest() != record.artifact_sha256:
+            raise ArtifactIntegrityError(
+                f"regenerated artifact of normalization {record.normalization_id} does not match "
+                "its record"
+            )
+        return artifact
 
     def get_normalized(self, normalization: UUID) -> NormalizedDocument:
         record = self._record(normalization)

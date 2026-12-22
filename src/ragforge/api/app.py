@@ -5,7 +5,7 @@ from contextlib import asynccontextmanager
 from typing import Annotated, Any
 from uuid import UUID
 
-from fastapi import Body, FastAPI, Header, Query, Request, UploadFile
+from fastapi import Body, FastAPI, Header, Path, Query, Request, UploadFile
 from fastapi.responses import JSONResponse, Response
 from minio.error import S3Error
 from pydantic import BaseModel, Field
@@ -23,6 +23,8 @@ from ragforge.domain.contracts import (
     DocumentVersion,
     EmbeddingModelRecord,
     EmbeddingSetRecord,
+    MigrationReport,
+    ModelMigration,
     NormalizationRecord,
     NormalizedDocument,
     PipelineFailure,
@@ -36,7 +38,7 @@ from ragforge.embeddings.indexing import IndexingResult, IndexingService
 from ragforge.embeddings.models import EmbedderInfo
 from ragforge.embeddings.service import MAX_PAGE as EMBEDDING_PAGE
 from ragforge.embeddings.service import EmbeddingResult, EmbeddingService
-from ragforge.evaluation.retrieval import RetrievalEvaluator
+from ragforge.evaluation.retrieval import RetrievalEvaluator, load_dataset
 from ragforge.events.dead_letters import MAX_LIMIT as DEAD_LETTER_PAGE
 from ragforge.events.dead_letters import (
     DeadLetter,
@@ -52,6 +54,15 @@ from ragforge.observability.http import ObservedFastAPI
 from ragforge.observability.state import register_state_metrics, unregister_state_metrics
 from ragforge.observability.tracing import configure_tracing
 from ragforge.orchestration.history import MAX_LIMIT, RunHistory
+from ragforge.orchestration.lineage import Lineage, LineageService
+from ragforge.orchestration.model_migration import (
+    DEFAULT_MAX_REGRESSION,
+    BuildReport,
+    CoverageSummary,
+    ModelMigrations,
+    ModelOverview,
+    ServingChange,
+)
 from ragforge.orchestration.pipeline import (
     STAGES,
     DocumentPipeline,
@@ -106,7 +117,8 @@ class EmbedRequest(BaseModel):
         default=None,
         max_length=64,
         pattern=VERSION_SELECTOR,
-        description="Embedding model name (latest version) or name@version; defaults to hashing",
+        description="Embedding model name (latest version) or name@version; defaults to the one "
+        "that serves",
     )
 
 
@@ -124,7 +136,7 @@ class PipelineRequest(BaseModel):
         default=None,
         max_length=64,
         pattern=VERSION_SELECTOR,
-        description="Embedding model selector; defaults to the configured model",
+        description="Embedding model selector; defaults to the serving model",
     )
 
 
@@ -153,6 +165,50 @@ class ReplayResult(BaseModel):
 
 class DiscardRequest(BaseModel):
     note: str = Field(min_length=1, max_length=1000, description="Why it needs no replay")
+
+
+class MigrateRequest(BaseModel):
+    candidate: str = Field(
+        max_length=64,
+        pattern=VERSION_SELECTOR,
+        description="Model that may replace the serving one",
+    )
+    note: str | None = Field(default=None, max_length=1000)
+
+
+class BuildRequest(BaseModel):
+    document_ids: list[UUID] | None = Field(
+        default=None, min_length=1, description="Only these documents; defaults to the corpus"
+    )
+    limit: int = Field(
+        default=100, ge=1, le=1000, description="Documents to index in this request; repeat it"
+    )
+
+
+class EvaluateRequest(BaseModel):
+    k: int = Field(default=10, ge=1, le=100)
+    max_regression: float = Field(
+        default=DEFAULT_MAX_REGRESSION,
+        ge=0,
+        le=1,
+        description="Loss of recall@K or nDCG@K, in any configuration, that still passes",
+    )
+
+
+class PromoteRequest(BaseModel):
+    accept_quarantined: bool = Field(
+        default=False, description="Accept documents whose text the candidate rejects"
+    )
+    note: str | None = Field(default=None, max_length=1000)
+
+
+class MigrationNote(BaseModel):
+    note: str = Field(min_length=1, max_length=1000, description="Why")
+
+
+class MigrationStatusReport(BaseModel):
+    migration: ModelMigration
+    coverage: dict[str, CoverageSummary]
 
 
 def create_app(
@@ -199,6 +255,8 @@ def create_app(
         app.state.history = RunHistory(ingestion.engine)
         app.state.dead_letters = DeadLetterQueue(ingestion.engine)
         app.state.reconciler = Reconciler(app.state.services, ingestion.settings)
+        app.state.lineage = LineageService(app.state.services)
+        app.state.migrations = ModelMigrations(app.state.services, app.state.retrieval)
         if ingestion.settings.state_metrics:
             # Pipeline state derived from PostgreSQL, whichever process did the work (ADR-014).
             register_state_metrics(ingestion.engine, ingestion.settings)
@@ -287,6 +345,14 @@ def create_app(
     def reconciler_of(request: Request) -> Reconciler:
         reconciler: Reconciler = request.app.state.reconciler
         return reconciler
+
+    def lineage_of(request: Request) -> LineageService:
+        lineage: LineageService = request.app.state.lineage
+        return lineage
+
+    def migrations_of(request: Request) -> ModelMigrations:
+        migrations: ModelMigrations = request.app.state.migrations
+        return migrations
 
     @app.post("/documents", response_model=IngestionResult)
     def ingest_document(
@@ -429,6 +495,123 @@ def create_app(
     def embedding_models(request: Request) -> list[EmbeddingModelRecord]:
         return embedding_of(request).models()
 
+    @app.get("/models/embeddings", response_model=list[ModelOverview])
+    def model_overview(request: Request) -> list[ModelOverview]:
+        """Every known model, the serving one first, and how much of the corpus it covers."""
+
+        return migrations_of(request).models()
+
+    @app.post("/models/embeddings/migrate", response_model=ModelMigration)
+    def start_migration(
+        request: Request,
+        body: MigrateRequest,
+        x_correlation_id: Annotated[UUID | None, Header()] = None,
+    ) -> ModelMigration:
+        """Open a migration from the serving model to a candidate. Embeds nothing yet."""
+
+        return migrations_of(request).start(body.candidate, body.note, x_correlation_id)
+
+    @app.get("/models/embeddings/migrations", response_model=list[ModelMigration])
+    def model_migrations(
+        request: Request, limit: Annotated[int, Query(ge=1, le=MAX_LIMIT)] = 50
+    ) -> list[ModelMigration]:
+        return migrations_of(request).migrations(limit)
+
+    @app.get("/models/embeddings/migrations/{migration_id}", response_model=MigrationStatusReport)
+    def model_migration(request: Request, migration_id: UUID) -> MigrationStatusReport:
+        """One migration with its reports, its transitions, and the coverage of both models."""
+
+        migrations = migrations_of(request)
+        return MigrationStatusReport(
+            migration=migrations.migration(migration_id),
+            coverage=migrations.coverage(migration_id),
+        )
+
+    @app.post("/models/embeddings/migrations/{migration_id}/build", response_model=BuildReport)
+    def build_candidate(
+        request: Request,
+        migration_id: UUID,
+        body: Annotated[BuildRequest | None, Body()] = None,
+        x_correlation_id: Annotated[UUID | None, Header()] = None,
+    ) -> BuildReport:
+        """Index the next documents with the candidate. Repeat until none are pending."""
+
+        body = body or BuildRequest()
+        return migrations_of(request).build(
+            migration_id,
+            documents=body.document_ids,
+            limit=body.limit,
+            correlation_id=x_correlation_id,
+        )
+
+    @app.post(
+        "/models/embeddings/migrations/{migration_id}/evaluate", response_model=MigrationReport
+    )
+    def evaluate_candidate(
+        request: Request,
+        migration_id: UUID,
+        body: Annotated[EvaluateRequest | None, Body()] = None,
+        x_correlation_id: Annotated[UUID | None, Header()] = None,
+    ) -> MigrationReport:
+        """Compare both models on RAGFORGE_EVALUATION_DATASET and store the report."""
+
+        body = body or EvaluateRequest()
+        settings = ingestion_of(request).settings
+        if settings.evaluation_dataset is None:
+            raise ConflictError("RAGFORGE_EVALUATION_DATASET is not set on the server")
+        dataset = load_dataset(
+            settings.evaluation_dataset,
+            settings.evaluation_root or settings.evaluation_dataset.parent,
+        )
+        return migrations_of(request).evaluate(
+            migration_id,
+            dataset,
+            k=body.k,
+            max_regression=body.max_regression,
+            correlation_id=x_correlation_id,
+        )
+
+    @app.post("/models/embeddings/migrations/{migration_id}/promote", response_model=ServingChange)
+    def promote_candidate(
+        request: Request,
+        migration_id: UUID,
+        body: Annotated[PromoteRequest | None, Body()] = None,
+        x_correlation_id: Annotated[UUID | None, Header()] = None,
+    ) -> ServingChange:
+        """Serve the candidate. Needs a stored report that passed and a complete index."""
+
+        body = body or PromoteRequest()
+        return migrations_of(request).promote(
+            migration_id,
+            body.note,
+            accept_quarantined=body.accept_quarantined,
+            correlation_id=x_correlation_id,
+        )
+
+    @app.post("/models/embeddings/migrations/{migration_id}/rollback", response_model=ServingChange)
+    def roll_back(
+        request: Request,
+        migration_id: UUID,
+        body: MigrationNote,
+        x_correlation_id: Annotated[UUID | None, Header()] = None,
+    ) -> ServingChange:
+        """Serve the previous model again, at once."""
+
+        return migrations_of(request).rollback(
+            migration_id, body.note, correlation_id=x_correlation_id
+        )
+
+    @app.post("/models/embeddings/migrations/{migration_id}/cancel", response_model=ModelMigration)
+    def cancel_migration(
+        request: Request,
+        migration_id: UUID,
+        body: MigrationNote,
+        x_correlation_id: Annotated[UUID | None, Header()] = None,
+    ) -> ModelMigration:
+        return migrations_of(request).cancel(
+            migration_id, body.note, correlation_id=x_correlation_id
+        )
+
     @app.post("/chunk-sets/{chunk_set_id}/lexical-index", response_model=LexicalIndexResult)
     def lexical_index(
         request: Request,
@@ -448,6 +631,21 @@ def create_app(
     @app.get("/retrieval-runs/{retrieval_run_id}", response_model=RetrievalRun)
     def retrieval_run(request: Request, retrieval_run_id: UUID) -> RetrievalRun:
         return retrieval_of(request).retrieval_run(retrieval_run_id)
+
+    @app.get("/retrieval-runs/{retrieval_run_id}/hits/{rank}/lineage", response_model=Lineage)
+    def hit_lineage(
+        request: Request,
+        retrieval_run_id: UUID,
+        rank: Annotated[int, Path(ge=1)],
+        verify: bool = False,
+    ) -> Lineage:
+        """Trace one hit to its original bytes; `verify` proves each step from stored data."""
+
+        return lineage_of(request).trace_hit(retrieval_run_id, rank, verify=verify)
+
+    @app.get("/chunks/{chunk_id}/lineage", response_model=Lineage)
+    def chunk_lineage(request: Request, chunk_id: UUID, verify: bool = False) -> Lineage:
+        return lineage_of(request).trace_chunk(chunk_id, verify=verify)
 
     @app.get("/rerankers", response_model=list[RerankerInfo])
     def rerankers(request: Request) -> list[RerankerInfo]:

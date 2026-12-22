@@ -7,7 +7,7 @@ from uuid import UUID
 
 import orjson
 
-from ragforge.domain.identity import configuration_fingerprint
+from ragforge.domain.identity import configuration_fingerprint, embedding_model_id
 from ragforge.embeddings.models import EmbeddingModel
 from ragforge.embeddings.validation import EmbeddingCandidate, EmbeddingInput
 from ragforge.processing.validation import RuleSet
@@ -17,6 +17,12 @@ SCHEMA_VERSION = "1"
 
 def model_fingerprint(model: EmbeddingModel) -> str:
     return configuration_fingerprint(model.configuration())
+
+
+def model_identity(model: EmbeddingModel) -> UUID:
+    """The `model_id` of a model's registry row, whether or not the row exists yet."""
+
+    return embedding_model_id(model_fingerprint(model))
 
 
 def embedding_configuration(

@@ -16,23 +16,30 @@ from prometheus_client.registry import CollectorRegistry
 from sqlalchemy import Engine, text
 from urllib3.exceptions import ProtocolError
 
+from ragforge.domain.contracts import EvaluationExample
+from ragforge.domain.identity import document_id as document_uuid
 from ragforge.embeddings.indexing import IndexingService
 from ragforge.embeddings.service import EmbeddingService
+from ragforge.evaluation.retrieval import Dataset
 from ragforge.ingestion.service import IngestionResult, IngestionService, upload_uri
 from ragforge.lakehouse.ledger import SOURCES
 from ragforge.observability.state import (
     BACKLOG_STAGES,
+    COVERAGE_STATES,
     KNOWN_STAGES,
     LAKEHOUSE_TABLES,
+    MIGRATION_STATUSES,
     STATE_METRICS,
     register_state_metrics,
     unregister_state_metrics,
 )
 from ragforge.orchestration.history import RunHistory
+from ragforge.orchestration.model_migration import ModelMigrations
 from ragforge.orchestration.pipeline import DocumentPipeline, Services, Stage
 from ragforge.processing.chunking.service import ChunkingService
 from ragforge.processing.service import NormalizationService
 from ragforge.retrieval.lexical import LexicalIndexService
+from ragforge.retrieval.service import RetrievalService
 
 if TYPE_CHECKING:
     from ragforge.domain.contracts import LakehouseCommit
@@ -119,6 +126,8 @@ def test_empty_schema_exposes_zeroed_families_without_error(scraper: Scraper) ->
         assert value(samples, "ragforge_storage_bytes", layer=layer) == 0
     assert value(samples, "ragforge_stored_records", kind="chunks") == 0
     assert pending(samples) == {source.table: 0 for source in SOURCES}
+    assert value(samples, "ragforge_serving_model_info", model="hashing@1") == 1
+    assert set(migration_states(samples).values()) == {0} == set(candidate(samples).values())
     for state in ("retained", "expired"):
         assert value(samples, "ragforge_lakehouse_commits", state=state) == 0
     for table in LAKEHOUSE_TABLES:
@@ -336,6 +345,71 @@ def test_state_follows_the_pipeline_from_ingestion_to_failures(
     samples = scraper.scrape()
     assert value(samples, "ragforge_documents", lifecycle_state="deleted") == 1
     assert value(samples, "ragforge_documents", lifecycle_state="active") == 4
+    unregister_state_metrics(scraper.registry)
+
+
+def migration_states(samples: Samples) -> dict[str, int]:
+    return {
+        status: int(value(samples, "ragforge_model_migrations", status=status))
+        for status in MIGRATION_STATUSES
+    }
+
+
+def candidate(samples: Samples) -> dict[str, int]:
+    return {
+        state: int(value(samples, "ragforge_model_migration_documents", state=state))
+        for state in COVERAGE_STATES
+    }
+
+
+def test_the_backlog_follows_the_serving_model(
+    ingestion: IngestionService,
+    services: Services,
+    retrieval: RetrievalService,
+    scraper: Scraper,
+) -> None:
+    pipeline = DocumentPipeline(services)
+    for name in ("one", "two", "three"):
+        pipeline.run(
+            upload(ingestion, f"{name}.md", f"# {name}\n\nAbout {name}.".encode()).document_id
+        )
+    migrations = ModelMigrations(services, retrieval)
+    migration = migrations.start("subword-hashing").migration_id
+    migrations.build(migration, limit=1)
+    samples = scraper.scrape()
+    assert candidate(samples) == {"indexed": 1, "quarantined": 0, "pending": 2}
+    assert migration_states(samples)["building"] == 1
+    # The candidate is not the pipeline's work, so its gaps are no backlog.
+    assert set(backlog(samples).values()) == {0}
+
+    migrations.build(migration)
+    example = EvaluationExample(
+        example_id="q",
+        question="About two?",
+        relevant_document_ids=[document_uuid("upload", upload_uri("two.md"))],
+    )
+    dataset = Dataset(name="synthetic", sha256="0" * 64, examples=[example])
+    migrations.evaluate(migration, dataset, max_regression=1.0)
+    migrations.promote(migration)
+    samples = scraper.scrape()
+    assert value(samples, "ragforge_serving_model_info", model="subword-hashing@1") == 1
+    assert ("ragforge_serving_model_info", (("model", "hashing@1"),)) not in samples
+    assert migration_states(samples)["promoted"] == 1
+    assert set(candidate(samples).values()) == {0}
+
+    late = upload(ingestion, "late.md", b"# Late\n\nEmbedded with the old model only.").document_id
+    for stage in ("normalization", "chunking", "lexical_indexing"):
+        pipeline.run_stage(stage, late)
+    with services.engine.connect() as connection:
+        chunk_set = connection.scalar(
+            text("SELECT chunk_set_id FROM chunk_sets WHERE document_id = :id"), {"id": late}
+        )
+    embedded = services.embedding.embed(chunk_set, "hashing")
+    assert embedded.embedding_set_id is not None
+    services.indexing.index(embedded.embedding_set_id)
+    assert backlog(scraper.scrape())["embedding"] == 1
+    pipeline.run(late)
+    assert backlog(scraper.scrape())["embedding"] == 0
     unregister_state_metrics(scraper.registry)
 
 

@@ -26,7 +26,6 @@ from ragforge.domain.contracts import (
 from ragforge.domain.errors import ArtifactIntegrityError, ConflictError, NotFoundError
 from ragforge.domain.identity import (
     configuration_fingerprint,
-    embedding_model_id,
     embedding_set_id,
     lineage_edge_id,
     quarantine_id,
@@ -35,10 +34,12 @@ from ragforge.embeddings import vectors
 from ragforge.embeddings.embedding_sets import (
     embedding_configuration,
     model_fingerprint,
+    model_identity,
     vectors_digest,
 )
 from ragforge.embeddings.models import EmbedderInfo, EmbedderRegistry, EmbeddingModel
 from ragforge.embeddings.models import default_registry as default_embedders
+from ragforge.embeddings.serving import resolve_model
 from ragforge.embeddings.validation import (
     DEFAULT_INPUT_RULES,
     DEFAULT_VECTOR_RULES,
@@ -142,6 +143,35 @@ def _stored(data: bytes, sha256: str, model: UUID, text_sha256: str) -> _Vector:
     return _Vector(data, sha256, vectors.norm(vectors.unpack(data)))
 
 
+def register_model(connection: Connection, model: EmbeddingModel) -> UUID:
+    """Enter a model in the registry of used models, unless it is there. Returns its ID."""
+
+    model_id = model_identity(model)
+    connection.execute(
+        text(
+            "INSERT INTO embedding_models (model_id, model, provider, model_name, revision, "
+            "dimension, distance, normalized, max_input_tokens, fingerprint, configuration) "
+            "VALUES (:id, :model, :provider, :name, :revision, :dimension, :distance, "
+            ":normalized, :max_tokens, :fingerprint, CAST(:configuration AS jsonb)) "
+            "ON CONFLICT (model_id) DO NOTHING"
+        ),
+        {
+            "id": model_id,
+            "model": model.model,
+            "provider": model.provider,
+            "name": model.model_name,
+            "revision": model.revision,
+            "dimension": model.dimension,
+            "distance": model.distance,
+            "normalized": model.normalized,
+            "max_tokens": model.max_input_tokens,
+            "fingerprint": model_fingerprint(model),
+            "configuration": _json(model.configuration()),
+        },
+    )
+    return model_id
+
+
 class EmbeddingService:
     def __init__(
         self,
@@ -164,7 +194,21 @@ class EmbeddingService:
         return cls(make_engine(settings), settings)
 
     def embedders(self) -> list[EmbedderInfo]:
-        return self.registry.describe()
+        """Every selectable model. The default is the one that serves."""
+
+        return self.registry.describe(self.resolve(None).model)
+
+    def resolve(self, selector: str | None) -> EmbeddingModel:
+        """The selected model, or the serving model without a selector."""
+
+        return resolve_model(self.engine, self.registry, selector)
+
+    def fingerprint(self, model: EmbeddingModel) -> str:
+        """The fingerprint of the embedding sets this service writes for a model."""
+
+        return configuration_fingerprint(
+            embedding_configuration(model, self.input_rules, self.vector_rules)
+        )
 
     def embed(
         self,
@@ -234,14 +278,14 @@ class EmbeddingService:
 
     def _plan(self, chunk_set: UUID, selector: str | None) -> _Plan:
         source = self._source(chunk_set)
-        model = self.registry.resolve(selector)
+        model = self.resolve(selector)
         configuration = embedding_configuration(model, self.input_rules, self.vector_rules)
         fingerprint = configuration_fingerprint(configuration)
         model_print = model_fingerprint(model)
         return _Plan(
             source,
             model,
-            embedding_model_id(model_print),
+            model_identity(model),
             model_print,
             configuration,
             fingerprint,
@@ -428,29 +472,7 @@ class EmbeddingService:
 
     @staticmethod
     def _register(connection: Connection, plan: _Plan) -> None:
-        model = plan.model
-        connection.execute(
-            text(
-                "INSERT INTO embedding_models (model_id, model, provider, model_name, revision, "
-                "dimension, distance, normalized, max_input_tokens, fingerprint, configuration) "
-                "VALUES (:id, :model, :provider, :name, :revision, :dimension, :distance, "
-                ":normalized, :max_tokens, :fingerprint, CAST(:configuration AS jsonb)) "
-                "ON CONFLICT (model_id) DO NOTHING"
-            ),
-            {
-                "id": plan.model_id,
-                "model": model.model,
-                "provider": model.provider,
-                "name": model.model_name,
-                "revision": model.revision,
-                "dimension": model.dimension,
-                "distance": model.distance,
-                "normalized": model.normalized,
-                "max_tokens": model.max_input_tokens,
-                "fingerprint": plan.model_fingerprint,
-                "configuration": _json(model.configuration()),
-            },
-        )
+        register_model(connection, plan.model)
         connection.execute(
             text(
                 "INSERT INTO embedding_configurations (fingerprint, model_id, configuration) "

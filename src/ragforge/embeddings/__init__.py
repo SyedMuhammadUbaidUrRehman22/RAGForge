@@ -4,6 +4,7 @@ from ragforge.embeddings.embedding_sets import (
     SCHEMA_VERSION,
     embedding_configuration,
     model_fingerprint,
+    model_identity,
     vectors_digest,
 )
 from ragforge.embeddings.models import (
@@ -13,6 +14,7 @@ from ragforge.embeddings.models import (
     EmbeddingModel,
     HashingEmbedder,
     SentenceTransformerEmbedder,
+    SubwordHashingEmbedder,
     default_registry,
 )
 from ragforge.embeddings.validation import (
@@ -34,8 +36,10 @@ __all__ = [
     "EmbeddingModel",
     "HashingEmbedder",
     "SentenceTransformerEmbedder",
+    "SubwordHashingEmbedder",
     "default_registry",
     "embedding_configuration",
     "model_fingerprint",
+    "model_identity",
     "vectors_digest",
 ]

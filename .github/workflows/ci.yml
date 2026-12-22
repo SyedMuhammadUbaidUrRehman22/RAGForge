@@ -48,3 +48,5 @@ jobs:
           docker compose --profile observability --profile streaming config -q
       - run: docker compose --profile streaming up -d --wait minio qdrant redpanda
       - run: uv run pytest tests/integration
+      # The showcase: real worker processes are killed and recovered on the services above.
+      - run: uv run pytest tests/e2e

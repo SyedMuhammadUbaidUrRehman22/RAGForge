@@ -15,7 +15,7 @@ chunk set --verify digest--> input rules --> cache lookup --> model (missing tex
 
 ```powershell
 uv run ragforge chunk <normalization-id>          # prints chunk_set_id
-uv run ragforge embed <chunk-set-id>              # hashing@1 by default
+uv run ragforge embed <chunk-set-id>              # the serving model, hashing@1 at first
 uv run ragforge embed <chunk-set-id> --model e5-small-v2
 uv run ragforge index <embedding-set-id>          # writes missing points only
 uv run ragforge index <embedding-set-id> --force  # upserts every point again
@@ -29,7 +29,7 @@ uv run ragforge embedders
 | `GET /embedding-sets/{id}` | One embedding set record |
 | `GET /embedding-sets/{id}/vectors?offset=0&limit=100` | Vectors in chunk order, each verified against its SHA-256; `limit` at most 1000 |
 | `POST /embedding-sets/{id}/index` | Optional JSON `{"force"}`; returns the collection and outcome |
-| `GET /embedders` | Selectable models; the default is marked |
+| `GET /embedders` | Selectable models; the serving one is marked as default |
 | `GET /embedding/models` | Every embedding model configuration that has been used |
 
 Unknown chunk sets and embedding sets return 404, unknown models 422, deleted
@@ -40,6 +40,7 @@ documents 409, and an unavailable Qdrant 503.
 | Model | Provider | Dimension | Input limit | Notes |
 | --- | --- | ---: | ---: | --- |
 | `hashing@1` (default) | `ragforge` | 384 | none | Deterministic feature hashing; no download |
+| `subword-hashing@1` | `ragforge` | 768 | none | The same with discounted common words and character trigrams |
 | configured, e.g. `e5-small-v2@1` | `sentence-transformers` | from its spec | from its spec | Pinned revision; needs the `ml` extra |
 
 `hashing@1` hashes case-folded `words@1` unigrams (weight `sqrt(count)`) and
@@ -48,6 +49,16 @@ uses only correctly rounded IEEE operations in a fixed order, so its vectors are
 bit-identical on every platform; a unit test pins the bytes of one vector. It
 captures lexical overlap only. It exists so that the whole pipeline, CI
 included, runs without downloading weights, and as a baseline for M5.
+
+`subword-hashing@1` (M10) hashes content words (weight 1), pairs of neighbouring content
+words (0.25), and character trigrams (0.35), and keeps common words and punctuation at 0.1,
+so that text made of nothing else still has a vector. It is not named `hashing@2`, because a
+selector without a version means the latest one: every deployment configured with `hashing`
+would have switched to it without an evaluation.
+
+Which model a stage or query uses when it names none is decided by the latest promotion in
+PostgreSQL, and by `RAGFORGE_DEFAULT_EMBEDDING_MODEL` until there is one. See
+[model-migration.md](model-migration.md).
 
 Sentence Transformers models are declared in settings. Each needs an immutable
 revision (a commit hash), its dimension, and its input limit, so the model
@@ -167,5 +178,5 @@ Metrics: `ragforge_stage_runs_total{stage="embedding"|"indexing", status}`,
   that is embedded again. Only texts that no retained set shares are generated.
 - Semantic chunking is still deferred. With `hashing@1` it would measure lexical
   overlap, not meaning.
-- Orchestration (M6) embeds with the configured or selected model only; other
-  models are embedded and indexed explicitly.
+- Orchestration (M6) embeds with the serving or selected model only. A model migration
+  (M10) embeds the corpus with another one.

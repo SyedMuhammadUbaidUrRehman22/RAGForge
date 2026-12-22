@@ -903,3 +903,84 @@ Known limitations:
   every sync fail until it is deleted and repaired (runbook).
 - The new dashboard row was checked for structure, not opened in Grafana. Its two panels on
   Iceberg operations stay empty while only the API is scraped.
+
+## 2026-12-22 - M10 model migration, lineage, and showcase
+
+Implemented (ADR-018, `docs/model-migration.md`, `docs/lineage.md`, `docs/showcase.md`):
+
+- `ragforge models` and `/models/embeddings`: start, build, evaluate, promote, roll back, and
+  cancel a migration of the embedding model. The candidate gets vectors and a collection of its
+  own. Both models are measured on one dataset, corpus digest, and set of configurations.
+- `serving_models`, an append-only log that says which model serves. Every process reads it per
+  request, so a switch needs no restart.
+- `subword-hashing@1`, a second deterministic model, so that there is a real candidate without
+  downloads.
+- `ragforge lineage` and two endpoints: from a recorded hit, or a chunk, back to the original
+  bytes, with the version of every transformation. `--verify` proves each step from stored data.
+- `ragforge demo`: a deterministic corpus with labelled questions and revisions, a closed-loop load
+  generator for the API, and a showcase in a sandbox of its own that kills a worker, uses up
+  retries, replays dead letters, and reconciles deliberate damage.
+- Dagster `model_migration_build_job`, three state metrics, a dashboard row, and runbooks for model
+  rollback and for restore, reindex, replay, and backfill.
+- Migration 0011: five tables for migrations, reports, transitions, and the serving model.
+- CI runs the showcase as `tests/e2e`.
+
+Decisions:
+
+- PostgreSQL decides which model serves, not a setting per process and not a Qdrant alias. A
+  process also embeds documents and queries, so all of them must agree.
+- A foreign key on a generated column refuses a promotion without a passing report of the same
+  migration, whatever code writes the row.
+- A promotion needs a complete index. A rollback needs only PostgreSQL and completes the index
+  afterwards, because it is used when something is wrong.
+- A process that lacks the serving model fails visibly instead of using its own default. The error is
+  not a `ConflictError`, because the pipeline reads that as "skip this document".
+- The new model is not called `hashing@2`. A selector without a version means the latest one, so
+  every deployment configured with `hashing` would have switched without an evaluation.
+- The backlog metric follows the serving model, so documents that a promotion left behind raise the
+  existing alert. No new alert was needed.
+
+Verified locally on 2026-12-22:
+
+- Ruff format and check passed, and strict mypy passed on 94 source files.
+- 359 unit tests (34 new), 184 integration tests (28 new), and 2 end-to-end tests passed, against
+  PostgreSQL 17, MinIO, Qdrant 1.15.4, and Redpanda v26.2.8. The integration tests ran in two
+  halves on separate scratch databases. One older test failed in that run, because it expected a
+  single registered model; it was corrected and passed alone.
+- promtool `check config`, `check rules`, and `test rules` passed, and the compose file is valid.
+- Exit criteria:
+  - *Migration never overwrites the incumbent index.* A test compares every point and stored vector
+    of the incumbent before and after a migration, and the showcase compares a digest of its whole
+    collection.
+  - *Promotion requires a stored report; rollback is demonstrated.* Tests force the update in SQL
+    without a report, with a failed one, and with one of another migration; PostgreSQL refuses each.
+    A running API answered with the new model right after a promotion, and with the old one right
+    after the rollback.
+  - *Any hit can be traced.* Hits in PDF, HTML, Markdown, and legacy text documents were proven at
+    every step. Tampering with the original, the artifact, the chunk, the vector, the point, or the
+    edges was each reported at the right step.
+  - *The final demo reports counts, skipped work, throughput, quality, and recovery.* A run with 500
+    documents passed all 18 checks. Its numbers are in `docs/showcase.md`.
+- On this repository's 41 documents and 32 questions, hybrid recall@10 rose from 0.594 to 0.844 and
+  nDCG@10 from 0.364 to 0.638.
+- The README commands ran on a scratch database, and so did the restore runbook: a dump was restored
+  into an empty database after later changes and the loss of a collection. That showed that a last
+  reconciliation is needed after the backfill, which the runbook now says.
+- Eight deliberate faults, for example an ignored corpus change or an unproven parsing step, were each
+  caught by a test.
+
+Remote CI has not yet run these changes.
+
+Known limitations:
+
+- The showcase was run with 50 and 500 documents, not with the blueprint's 100,000.
+- Hybrid queries took 0.6 s at the median with 500 generated documents and four clients. BM25 is
+  computed in Python, and these documents share most of their words.
+- Vectors and collections of models that no longer serve are kept. Nothing retires a model.
+- A changed default model before the first promotion still switches without an evaluation.
+- 32 and 64 questions detect large changes only. The new model's weights were chosen with the 32
+  questions in view, so that comparison favours it.
+- Real embedding weights were not tested. The simulated outage is a model that raises connection
+  errors.
+- Of the blueprint's sources, only files and uploads are implemented.
+- The new dashboard row was checked for structure, not opened in Grafana.

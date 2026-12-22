@@ -86,6 +86,9 @@ def populated(monkeypatch: pytest.MonkeyPatch) -> None:
             tables={table: state._TableSize(1, 1, 10) for table in state.LAKEHOUSE_TABLES},
             pins={"pinned": 1},
         ),
+        serving_model="hashing@1",
+        migrations={"building": 1},
+        migration_documents={"pending": 3},
     )
     storage = state._Storage(
         {kind: 1 for kind in state.RECORD_KINDS},

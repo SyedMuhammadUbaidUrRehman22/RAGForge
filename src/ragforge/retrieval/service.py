@@ -29,10 +29,11 @@ from sqlalchemy import Connection, Engine, text
 from ragforge.config import Settings
 from ragforge.domain.contracts import RetrievalHit, RetrievalQuery, RetrievalRun
 from ragforge.domain.errors import NotFoundError
-from ragforge.domain.identity import configuration_fingerprint, embedding_model_id
-from ragforge.embeddings.embedding_sets import model_fingerprint
+from ragforge.domain.identity import configuration_fingerprint
+from ragforge.embeddings.embedding_sets import model_fingerprint, model_identity
 from ragforge.embeddings.models import EmbedderRegistry, EmbeddingModel
 from ragforge.embeddings.models import default_registry as default_embedders
+from ragforge.embeddings.serving import resolve_model
 from ragforge.observability import observe_model, observe_vector, record_retrieval
 from ragforge.observability.tracing import correlation_scope, current_correlation, span
 from ragforge.processing.chunking import (
@@ -52,6 +53,17 @@ from ragforge.storage.database import make_engine
 SCHEMA_VERSION = "1"
 Method = Literal["bm25", "vector", "hybrid"]
 FILTER_KEYS = frozenset({"document_ids"})
+CURRENT_CHUNK_SETS = (
+    "SELECT DISTINCT ON (s.version_id) s.chunk_set_id, s.document_id, s.version_id "
+    "FROM chunk_sets s JOIN documents d ON d.document_id = s.document_id "
+    "AND d.current_version_id = s.version_id AND d.lifecycle_state = 'active' "
+    "JOIN normalized_documents n ON n.normalization_id = s.normalization_id "
+    "WHERE s.fingerprint = :fingerprint "
+    "AND (CAST(:documents AS uuid[]) IS NULL "
+    "OR s.document_id = ANY(CAST(:documents AS uuid[]))) "
+    "ORDER BY s.version_id, n.created_at DESC, n.normalization_id DESC"
+)
+"""The corpus of one chunking configuration: one chunk set per active document."""
 
 
 def default_chunking_fingerprint() -> str:
@@ -72,7 +84,7 @@ class RetrievalRequest(BaseModel):
         default=None,
         max_length=64,
         pattern=r"^[a-z0-9_-]+(@[0-9]+)?$",
-        description="Embedding model for vector and hybrid retrieval; defaults to the default",
+        description="Embedding model for vector and hybrid retrieval; defaults to the serving one",
     )
     chunking_fingerprint: str | None = Field(
         default=None,
@@ -204,7 +216,7 @@ class RetrievalService:
 
         uses_vectors = request.method in ("vector", "hybrid")
         uses_bm25 = request.method in ("bm25", "hybrid")
-        model = self.embedders.resolve(request.model) if uses_vectors else None
+        model = resolve_model(self.engine, self.embedders, request.model) if uses_vectors else None
         if model is None and request.model is not None:
             raise ValueError(f"method {request.method} does not use an embedding model")
         reranker = self.rerankers.resolve(request.reranker) if request.reranker else None
@@ -226,7 +238,7 @@ class RetrievalService:
         if reranker is not None:
             configuration["reranker"] = reranker.configuration()
             configuration["rerank_depth"] = self.settings.rerank_depth
-        model_id = embedding_model_id(model_fingerprint(model)) if model else None
+        model_id = model_identity(model) if model else None
         return Plan(
             request.method,
             model,
@@ -302,18 +314,11 @@ class RetrievalService:
     ) -> Corpus:
         rows = connection.execute(
             text(
-                "SELECT DISTINCT ON (s.version_id) s.chunk_set_id, "
-                "EXISTS (SELECT 1 FROM lexical_index_sets l WHERE l.chunk_set_id = s.chunk_set_id "
+                "SELECT c.chunk_set_id, "
+                "EXISTS (SELECT 1 FROM lexical_index_sets l WHERE l.chunk_set_id = c.chunk_set_id "
                 "AND l.analyzer = :analyzer) AS lexical, "
-                "EXISTS (SELECT 1 FROM embedding_sets e WHERE e.chunk_set_id = s.chunk_set_id "
-                "AND e.model_id = :model) AS vector "
-                "FROM chunk_sets s JOIN documents d ON d.document_id = s.document_id "
-                "AND d.current_version_id = s.version_id AND d.lifecycle_state = 'active' "
-                "JOIN normalized_documents n ON n.normalization_id = s.normalization_id "
-                "WHERE s.fingerprint = :fingerprint "
-                "AND (CAST(:documents AS uuid[]) IS NULL "
-                "OR s.document_id = ANY(CAST(:documents AS uuid[]))) "
-                "ORDER BY s.version_id, n.created_at DESC, n.normalization_id DESC"
+                "EXISTS (SELECT 1 FROM embedding_sets e WHERE e.chunk_set_id = c.chunk_set_id "
+                f"AND e.model_id = :model) AS vector FROM ({CURRENT_CHUNK_SETS}) c"
             ),
             {
                 "analyzer": self.analyzer.analyzer_version,

@@ -131,7 +131,7 @@ def test_cross_encoder_loads_lazily_and_registry_resolves_rerankers() -> None:
 
 
 def service() -> RetrievalService:
-    # Planning touches neither the database nor Qdrant.
+    # Planning reads the database only to find the serving model, when a request names none.
     return RetrievalService(
         create_engine("postgresql+psycopg://invalid/none"),
         QdrantClient(location=":memory:"),
@@ -145,9 +145,11 @@ def test_plans_fingerprint_everything_that_changes_rankings() -> None:
     assert bm25.model is None and "model" not in bm25.configuration
     assert bm25.configuration["bm25"] == {"k1": 1.2, "b": 0.75}
     assert bm25.fingerprint == configuration_fingerprint(bm25.configuration)
-    hybrid = retrieval.plan(RetrievalRequest(query="x"))
-    reranked = retrieval.plan(RetrievalRequest(query="x", reranker="proximity"))
-    other_query = retrieval.plan(RetrievalRequest(query="something else", limit=50))
+    hybrid = retrieval.plan(RetrievalRequest(query="x", model="hashing"))
+    reranked = retrieval.plan(RetrievalRequest(query="x", model="hashing", reranker="proximity"))
+    other_query = retrieval.plan(
+        RetrievalRequest(query="something else", model="hashing", limit=50)
+    )
     assert hybrid.model is not None and hybrid.configuration["rrf_k"] == 60
     assert len({bm25.fingerprint, hybrid.fingerprint, reranked.fingerprint}) == 3
     assert other_query.fingerprint == hybrid.fingerprint  # the query is not configuration

@@ -345,6 +345,71 @@ class EvaluationExample(Contract):
     relevant_evidence: list[str] = Field(default_factory=list)
 
 
+MigrationStatus = Literal["building", "evaluated", "promoted", "rolled_back", "cancelled"]
+
+
+class ConfigurationComparison(Contract):
+    """One retrieval configuration, measured with the incumbent and with the candidate model.
+
+    `better`, `worse`, and `tied` count questions by nDCG@K under the candidate.
+    """
+
+    configuration: str
+    incumbent_evaluation_run_id: UUID
+    candidate_evaluation_run_id: UUID
+    incumbent: dict[str, float]
+    candidate: dict[str, float]
+    better: int = Field(ge=0)
+    worse: int = Field(ge=0)
+    tied: int = Field(ge=0)
+
+
+class MigrationReport(Contract):
+    """The stored evidence a promotion needs. `passed` is false exactly when `failures` is not
+    empty: some metric fell by more than `max_regression`."""
+
+    report_id: UUID
+    migration_id: UUID
+    dataset: str
+    dataset_sha256: Sha256
+    corpus_sha256: Sha256
+    chunk_set_count: int = Field(gt=0)
+    query_count: int = Field(gt=0)
+    k: int = Field(gt=0)
+    max_regression: float = Field(ge=0, le=1)
+    passed: bool
+    failures: list[str]
+    comparisons: list[ConfigurationComparison]
+    created_at: datetime
+
+
+class MigrationTransition(Contract):
+    """One step of a migration: who asked can be found by its correlation ID."""
+
+    from_status: MigrationStatus | None = None
+    to_status: MigrationStatus
+    report_id: UUID | None = None
+    correlation_id: UUID
+    note: str | None = None
+    created_at: datetime
+
+
+class ModelMigration(Contract):
+    """Replacing the serving embedding model (incumbent) by another one (candidate)."""
+
+    migration_id: UUID
+    status: MigrationStatus
+    incumbent_model_id: UUID
+    incumbent_model: str
+    candidate_model_id: UUID
+    candidate_model: str
+    promoted_report_id: UUID | None = None
+    created_at: datetime
+    updated_at: datetime
+    reports: list[MigrationReport] = Field(default_factory=list)
+    transitions: list[MigrationTransition] = Field(default_factory=list)
+
+
 LakehouseOperation = Literal["sync", "evolve", "backfill", "compact"]
 
 

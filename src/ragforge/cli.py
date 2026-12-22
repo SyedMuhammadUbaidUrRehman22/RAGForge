@@ -42,14 +42,19 @@ from ragforge.storage.database import make_engine
 
 if TYPE_CHECKING:
     from ragforge.lakehouse.store import Lakehouse
+    from ragforge.orchestration.model_migration import ModelMigrations, ServingChange
 
 app = typer.Typer(help="RAGForge data infrastructure commands.")
 events_app = typer.Typer(help="Event-driven processing: relay, consumers, and dead letters.")
 app.add_typer(events_app, name="events")
+models_app = typer.Typer(help="Embedding models: which one serves, and migrating to another.")
+app.add_typer(models_app, name="models")
 lakehouse_app = typer.Typer(
     help="Iceberg lakehouse: export, time travel, evolution, and maintenance."
 )
 app.add_typer(lakehouse_app, name="lakehouse")
+demo_app = typer.Typer(help="Demo corpus, load generator, and the scripted showcase.")
+app.add_typer(demo_app, name="demo")
 logger = structlog.get_logger()
 
 
@@ -185,7 +190,7 @@ def embed(
 ) -> None:
     """Embed every chunk of a chunk set (a chunk_set_id from `chunk`), or quarantine it.
 
-    MODEL is a name (latest version) or name@version; the default is hashing. Vectors
+    MODEL is a name (latest version) or name@version; the default is the one that serves. Vectors
     already stored for the same model and chunk text are reused, not regenerated.
     Re-running with the same input and configuration does no new work.
     """
@@ -204,7 +209,10 @@ def embed(
 
 @app.command("embedders")
 def list_embedders() -> None:
-    """List embedding models that can be selected; the default is marked."""
+    """List embedding models that can be selected; the configured default is marked.
+
+    `ragforge models list` shows which one serves, which a promotion can change.
+    """
     for info in default_embedders(get_settings()).describe():
         typer.echo(info.model_dump_json())
 
@@ -518,6 +526,43 @@ def retrieve(
     for hit in result.hits:
         snippet = " ".join(hit.text.split())[:100]
         typer.echo(f"{hit.rank:>3}. {hit.score:.4f}  {hit.title} | {snippet}")
+
+
+@app.command()
+def lineage(
+    identifier: Annotated[UUID, typer.Argument(help="A retrieval run ID, or a chunk ID")],
+    rank: Annotated[int, typer.Option(min=1, help="Which hit of the retrieval run")] = 1,
+    chunk_id: Annotated[bool, typer.Option("--chunk", help="The ID names a chunk")] = False,
+    verify: Annotated[
+        bool, typer.Option("--verify", help="Prove each step from the stored bytes")
+    ] = False,
+) -> None:
+    """Trace a retrieval hit back to its original bytes and everything that transformed them.
+
+    Prints the path as JSON. With --verify, exits 1 when a step contradicts its record.
+    """
+
+    from ragforge.orchestration.lineage import LineageService
+    from ragforge.orchestration.pipeline import Services
+
+    settings = get_settings()
+    with traced("lineage", settings):
+        services = Services.from_settings(settings)
+        try:
+            service = LineageService(services)
+            found = (
+                service.trace_chunk(identifier, verify=verify)
+                if chunk_id
+                else service.trace_hit(identifier, rank, verify=verify)
+            )
+        except NotFoundError as error:
+            typer.echo(f"error: {error}", err=True)
+            raise typer.Exit(2) from error
+        finally:
+            services.close()
+    typer.echo(found.model_dump_json())
+    if verify and not found.verified:
+        raise typer.Exit(1)
 
 
 @app.command("rerankers")
@@ -845,6 +890,202 @@ def discard_dead_letter(
 
 
 @contextmanager
+def _migrations(
+    command: str, correlation_id: UUID | None = None
+) -> Iterator[tuple["ModelMigrations", UUID]]:
+    """Run one models command as one trace; a refused request exits with 2."""
+
+    from ragforge.orchestration.model_migration import ModelMigrations
+    from ragforge.orchestration.pipeline import Services
+
+    settings = get_settings()
+    with traced(f"models-{command}", settings, correlation_id) as correlation:
+        services = Services.from_settings(settings)
+        try:
+            retrieval = RetrievalService(services.engine, services.indexing.client, settings)
+            yield ModelMigrations(services, retrieval), correlation
+        except (NotFoundError, ConflictError, ValueError) as error:
+            typer.echo(f"error: {error}", err=True)
+            raise typer.Exit(2) from error
+        finally:
+            services.close()
+
+
+@models_app.command("list")
+def list_models() -> None:
+    """Print every known model with its index coverage, the serving one first."""
+
+    with _migrations("list") as (migrations, _):
+        found = migrations.models()
+    for model in found:
+        typer.echo(model.model_dump_json())
+
+
+@models_app.command("migrate")
+def migrate_model(
+    candidate: Annotated[str, typer.Argument(help="name or name@version")],
+    note: str | None = None,
+    correlation_id: UUID | None = None,
+) -> None:
+    """Open a migration from the serving model to CANDIDATE. `build` then embeds the corpus."""
+
+    with _migrations("migrate", correlation_id) as (migrations, correlation):
+        found = migrations.start(candidate, note, correlation)
+    typer.echo(found.model_dump_json())
+
+
+@models_app.command("migrations")
+def list_migrations(limit: Annotated[int, typer.Option(min=1, max=500)] = 20) -> None:
+    """Print the latest migrations, one JSON line each, newest first."""
+
+    with _migrations("migrations") as (migrations, _):
+        found = migrations.migrations(limit)
+    for migration in found:
+        typer.echo(migration.model_dump_json(exclude={"reports", "transitions"}))
+
+
+@models_app.command("show")
+def show_migration(migration_id: UUID) -> None:
+    """Print one migration with its reports, its transitions, and both models' coverage."""
+
+    with _migrations("show") as (migrations, _):
+        found = migrations.migration(migration_id).model_dump(mode="json")
+        coverage = migrations.coverage(migration_id)
+    typer.echo(
+        _json(found | {"coverage": {role: item.model_dump() for role, item in coverage.items()}})
+    )
+
+
+@models_app.command("build")
+def build_candidate(
+    migration: Annotated[UUID | None, typer.Option(help="Default: the open migration")] = None,
+    document: Annotated[
+        list[UUID] | None, typer.Option(help="Only this document (repeatable), as a trial")
+    ] = None,
+    limit: Annotated[int | None, typer.Option(min=1, help="At most this many documents")] = None,
+    correlation_id: UUID | None = None,
+) -> None:
+    """Embed and index the corpus with the candidate, in a collection of its own.
+
+    Continues where an earlier build stopped. Exits 1 when a document failed.
+    """
+
+    with _migrations("build", correlation_id) as (migrations, correlation):
+        report = migrations.build(
+            migration or migrations.open_migration(),
+            documents=document,
+            limit=limit,
+            correlation_id=correlation,
+        )
+    typer.echo(report.model_dump_json())
+    if report.failures:
+        raise typer.Exit(1)
+
+
+@models_app.command("evaluate")
+def evaluate_candidate(
+    dataset: Annotated[Path, typer.Argument(exists=True, dir_okay=False)],
+    root: Annotated[Path, typer.Option(exists=True, file_okay=False)] = Path("."),
+    k: Annotated[int, typer.Option(min=1, max=100)] = 10,
+    max_regression: Annotated[
+        float, typer.Option(min=0, max=1, help="Loss of recall@K or nDCG@K that still passes")
+    ] = 0.02,
+    migration: Annotated[UUID | None, typer.Option(help="Default: the open migration")] = None,
+    json_output: Annotated[bool, typer.Option("--json")] = False,
+    correlation_id: UUID | None = None,
+) -> None:
+    """Compare the candidate with the incumbent on a labelled question set, and store it.
+
+    Exits 1 when the candidate lost more than --max-regression in any configuration.
+    """
+
+    from ragforge.evaluation.retrieval import load_dataset
+    from ragforge.orchestration.model_migration import format_report
+
+    with _migrations("evaluate", correlation_id) as (migrations, correlation):
+        report = migrations.evaluate(
+            migration or migrations.open_migration(),
+            load_dataset(dataset, root),
+            k=k,
+            max_regression=max_regression,
+            correlation_id=correlation,
+        )
+    typer.echo(report.model_dump_json() if json_output else format_report(report))
+    if not report.passed:
+        raise typer.Exit(1)
+
+
+def _echo_change(change: "ServingChange") -> None:
+    """The switch has happened, so what its index still lacks is a warning, not an error."""
+
+    typer.echo(change.model_dump_json())
+    lacking = change.catch_up.coverage.pending
+    if lacking:
+        typer.echo(
+            f"warning: {lacking} documents are not indexed with {change.serving_model}; "
+            "run `ragforge backfill --all`",
+            err=True,
+        )
+    if change.missing_points != 0:
+        typer.echo(
+            f"warning: the index of {change.serving_model} is incomplete or did not answer; "
+            "run `ragforge reconcile --check vectors --repair`",
+            err=True,
+        )
+
+
+@models_app.command("promote")
+def promote_candidate(
+    migration: Annotated[UUID | None, typer.Option(help="Default: the open migration")] = None,
+    accept_quarantined: Annotated[
+        bool, typer.Option(help="Accept documents whose text the candidate rejects")
+    ] = False,
+    note: str | None = None,
+    correlation_id: UUID | None = None,
+) -> None:
+    """Serve the candidate from now on. Refused without a stored report that passed."""
+
+    with _migrations("promote", correlation_id) as (migrations, correlation):
+        change = migrations.promote(
+            migration or migrations.open_migration(),
+            note,
+            accept_quarantined=accept_quarantined,
+            correlation_id=correlation,
+        )
+    _echo_change(change)
+
+
+@models_app.command("rollback")
+def rollback_model(
+    note: Annotated[str, typer.Option(help="Why the model is rolled back")],
+    migration: Annotated[UUID | None, typer.Option(help="Default: the latest promotion")] = None,
+    correlation_id: UUID | None = None,
+) -> None:
+    """Serve the previous model again at once, then index what it missed meanwhile."""
+
+    with _migrations("rollback", correlation_id) as (migrations, correlation):
+        change = migrations.rollback(
+            migration or migrations.latest_promotion(), note, correlation_id=correlation
+        )
+    _echo_change(change)
+
+
+@models_app.command("cancel")
+def cancel_migration(
+    note: Annotated[str, typer.Option(help="Why the migration is given up")],
+    migration: Annotated[UUID | None, typer.Option(help="Default: the open migration")] = None,
+    correlation_id: UUID | None = None,
+) -> None:
+    """Give an open migration up. The vectors built so far stay and can be reused."""
+
+    with _migrations("cancel", correlation_id) as (migrations, correlation):
+        found = migrations.cancel(
+            migration or migrations.open_migration(), note, correlation_id=correlation
+        )
+    typer.echo(found.model_dump_json())
+
+
+@contextmanager
 def _lakehouse(
     command: str, correlation_id: UUID | None = None
 ) -> Iterator[tuple["Lakehouse", UUID]]:
@@ -1089,6 +1330,176 @@ def lakehouse_release(
 
         pin = EvaluationCorpora(lakehouse).release(evaluation_run_id, note)
     typer.echo(pin.model_dump_json())
+
+
+@demo_app.command("corpus")
+def demo_corpus(
+    directory: Path,
+    documents: Annotated[int, typer.Option(min=1, max=1_000_000)] = 200,
+    seed: int = 7,
+) -> None:
+    """Generate a corpus in an empty directory: documents, questions, and a manifest.
+
+    The same seed and size give the same bytes on every machine.
+    """
+    from ragforge.demo.corpus import generate
+
+    try:
+        manifest = generate(directory, documents, seed)
+    except ValueError as error:
+        typer.echo(f"error: {error}", err=True)
+        raise typer.Exit(2) from error
+    typer.echo(manifest.model_dump_json(exclude={"files"}))
+
+
+@demo_app.command("revise")
+def demo_revise(
+    directory: Annotated[Path, typer.Argument(exists=True, file_okay=False)],
+    share: Annotated[float, typer.Option(min=0, max=1)] = 0.02,
+) -> None:
+    """Change a share of a generated corpus, reproducibly. Prints the changed files."""
+    from ragforge.demo.corpus import revise
+
+    try:
+        changed = revise(directory, share)
+    except ValueError as error:
+        typer.echo(f"error: {error}", err=True)
+        raise typer.Exit(2) from error
+    for path in changed:
+        typer.echo(str(path))
+
+
+@demo_app.command("load")
+def demo_load(
+    url: Annotated[str, typer.Option(help="Base URL of a running API")] = "http://localhost:8000",
+    upload: Annotated[
+        list[Path] | None,
+        typer.Option(exists=True, help="Upload these files or directories first (repeatable)"),
+    ] = None,
+    questions: Annotated[
+        Path | None,
+        typer.Option(exists=True, dir_okay=False, help="Retrieval dataset to query with"),
+    ] = None,
+    requests: Annotated[int, typer.Option(min=1, max=1_000_000)] = 200,
+    concurrency: Annotated[int, typer.Option(min=1, max=256)] = 4,
+    method: str = "hybrid",
+) -> None:
+    """Send uploads or queries to a running API from concurrent clients.
+
+    Prints one JSON report per load: throughput, latency percentiles, and errors by kind.
+    Exits 1 when a request failed. Uploads are ingested and queries are recorded by the
+    target like any others.
+    """
+    from functools import partial
+
+    from ragforge.demo.load import HttpTarget, read_questions, run_load
+    from ragforge.evaluation.chunking import corpus_files
+
+    if not upload and questions is None:
+        typer.echo("error: give --upload, --questions, or both", err=True)
+        raise typer.Exit(2)
+    target = HttpTarget(url, concurrency)
+    reports = []
+    try:
+        if upload:
+            uploads = [partial(target.upload, path) for path in corpus_files(upload)]
+            reports.append(run_load("uploads", uploads, concurrency)[0])
+        if questions is not None:
+            asked = read_questions(questions)
+            queries = [
+                partial(target.retrieve, asked[number % len(asked)], method)
+                for number in range(requests)
+            ]
+            reports.append(run_load(f"{method} queries", queries, concurrency)[0])
+    except ValueError as error:
+        typer.echo(f"error: {error}", err=True)
+        raise typer.Exit(2) from error
+    for report in reports:
+        typer.echo(report.model_dump_json())
+    if any(report.failed for report in reports):
+        raise typer.Exit(1)
+
+
+@demo_app.command("run")
+def demo_run(
+    output: Annotated[
+        Path | None, typer.Option(help="Empty directory for the report; default data/demo/<time>")
+    ] = None,
+    documents: Annotated[int, typer.Option(min=50, max=1_000_000)] = 200,
+    seed: int = 7,
+    concurrency: Annotated[int, typer.Option(min=1, max=10)] = 4,
+    queries: Annotated[int, typer.Option(min=1, max=1_000_000)] = 200,
+    streaming: Annotated[
+        bool, typer.Option(help="Demonstrate the outage on the broker, when one answers")
+    ] = True,
+    keep: Annotated[bool, typer.Option("--keep", help="Keep the sandbox to look around")] = False,
+) -> None:
+    """Run the showcase: ingest, change, migrate, break, recover, and prove each claim.
+
+    It works in a PostgreSQL schema, buckets, collections, and topics of its own on the
+    configured servers and removes them afterwards; nothing else is written. Writes
+    showcase.md, showcase.json, and the workers' logs. Exits 1 when a check failed.
+    """
+    from ragforge.demo.report import markdown
+    from ragforge.demo.sandbox import Sandbox
+    from ragforge.demo.showcase import Showcase
+
+    output = output or Path("data/demo") / datetime.now(UTC).strftime("%Y%m%dT%H%M%SZ")
+    if output.exists() and any(output.iterdir()):
+        typer.echo(f"error: {output} is not empty", err=True)
+        raise typer.Exit(2)
+    # The story is told by the showcase itself; the workers' logs are kept in files.
+    settings = get_settings().model_copy(update={"log_level": "ERROR"})
+    sandbox = Sandbox(settings)
+    with traced("demo-run", settings):
+        try:
+            sandbox.create()
+            showcase = Showcase(
+                sandbox,
+                output,
+                documents=documents,
+                seed=seed,
+                concurrency=concurrency,
+                queries=queries,
+                streaming=streaming,
+                say=typer.echo,
+            )
+            try:
+                report = showcase.run()
+            finally:
+                showcase.close()
+        except (ValueError, RuntimeError) as error:
+            typer.echo(f"error: {error}", err=True)
+            raise typer.Exit(2) from error
+        finally:
+            if keep:
+                typer.echo(f"kept; delete it with: ragforge demo remove {sandbox.name}")
+            else:
+                for problem in sandbox.remove():
+                    typer.echo(f"warning: could not delete {sandbox.name} {problem}", err=True)
+    (output / "showcase.md").write_text(markdown(report), "utf-8", newline="\n")
+    (output / "showcase.json").write_text(report.model_dump_json(indent=2), "utf-8")
+    typer.echo(f"{'passed' if report.passed else 'FAILED'}: see {output / 'showcase.md'}")
+    if not report.passed:
+        raise typer.Exit(1)
+
+
+@demo_app.command("remove")
+def demo_remove(name: Annotated[str, typer.Argument(help="demo_<12 hex digits>")]) -> None:
+    """Delete a sandbox that `demo run --keep` or an interrupted run left behind."""
+    from ragforge.demo.sandbox import Sandbox
+
+    try:
+        sandbox = Sandbox(get_settings(), name)
+    except ValueError as error:
+        typer.echo(f"error: {error}", err=True)
+        raise typer.Exit(2) from error
+    problems = sandbox.remove()
+    for problem in problems:
+        typer.echo(f"error: could not delete {name} {problem}", err=True)
+    if problems:
+        raise typer.Exit(1)
+    typer.echo(f"deleted {name}")
 
 
 if __name__ == "__main__":

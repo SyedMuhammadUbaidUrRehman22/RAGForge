@@ -403,3 +403,65 @@ def test_lakehouse_migration_downgrades_reapplies_and_keeps_recorded_commits(
         config = Config("alembic.ini")
         config.attributes["connection"] = connection
         command.downgrade(config, "0009")
+
+
+@pytest.mark.integration
+def test_model_migration_schema_downgrades_reapplies_and_keeps_decisions(
+    database: Engine,
+) -> None:
+    tables = {
+        "model_migrations",
+        "model_migration_reports",
+        "model_migration_evaluations",
+        "model_migration_transitions",
+        "serving_models",
+    }
+    with database.begin() as connection:
+        config = Config("alembic.ini")
+        config.attributes["connection"] = connection
+        command.downgrade(config, "0010")
+        assert not tables & set(inspect(connection).get_table_names())
+        command.upgrade(config, "head")
+        assert tables <= set(inspect(connection).get_table_names())
+
+    old, new, migration, second = (uuid4() for _ in range(4))
+    with database.begin() as connection:
+        for model, digit in ((old, "a"), (new, "b")):
+            connection.execute(
+                text(
+                    "INSERT INTO embedding_models (model_id, fingerprint, model, provider, "
+                    "model_name, dimension, distance, normalized, configuration) "
+                    "VALUES (:id, :f, :name, 'test', 'test', 8, 'cosine', true, '{}')"
+                ),
+                {"id": model, "f": digit * 64, "name": f"model-{digit}@1"},
+            )
+        start = (
+            "INSERT INTO model_migrations (migration_id, incumbent_model_id, candidate_model_id, "
+            "status) VALUES (:id, :old, :new, 'building')"
+        )
+        connection.execute(text(start), {"id": migration, "old": old, "new": new})
+    for parameters, constraint in (
+        ({"id": second, "old": old, "new": new}, "uq_model_migrations_open"),
+        ({"id": second, "old": old, "new": old}, "ck_model_migrations_models"),
+    ):
+        with pytest.raises(IntegrityError, match=constraint), database.begin() as connection:
+            connection.execute(text(start), parameters)
+    # A verdict cannot contradict its own list of failures.
+    with (
+        pytest.raises(IntegrityError, match="ck_model_migration_reports_verdict"),
+        database.begin() as connection,
+    ):
+        connection.execute(
+            text(
+                "INSERT INTO model_migration_reports (report_id, migration_id, dataset, "
+                "dataset_sha256, corpus_sha256, chunk_set_count, query_count, k, "
+                "max_regression, passed, failures, comparisons) VALUES (:id, :id, 'd', :f, :f, "
+                "1, 1, 1, 0, true, '[\"recall fell\"]', '[]')"
+            ),
+            {"id": migration, "f": "c" * 64},
+        )
+    # Without these rows every process would serve its configured default model again.
+    with pytest.raises(DBAPIError, match="refuses to discard"), database.begin() as connection:
+        config = Config("alembic.ini")
+        config.attributes["connection"] = connection
+        command.downgrade(config, "0010")

@@ -32,15 +32,22 @@ Backlog (`ragforge_backlog_documents{stage}`)
       fingerprint, for documents whose normalization is done.
     - lexical_indexing: `lexical_index_sets` under the default analyzer, for
       documents with a chunk set.
-    - embedding: `embedding_sets` or an embedding quarantine under the default
-      embedding model's fingerprint (`settings.default_embedding_model`), for
-      documents with a chunk set. A pipeline run with another `model` is not tracked.
+    - embedding: `embedding_sets` or an embedding quarantine under the serving
+      embedding model's fingerprint, for documents with a chunk set. That is the model of
+      the latest promotion or rollback, or `settings.default_embedding_model` before the
+      first. A pipeline run with another `model` is not tracked.
     - indexing: the `embedding_set -> vector_collection` lineage edge, for documents
       with an embedding set (the checkpoint of `IndexingService`, PostgreSQL only).
 
     Ingestion and reconciliation have no queue. A stage whose default configuration
-    cannot be resolved (for example `default_embedding_model` names an unregistered
-    model) is omitted and logged once; the other stages are unaffected.
+    cannot be resolved (for example the serving model is not registered in this process)
+    is omitted and logged once; the other stages are unaffected.
+
+Embedding models
+    `ragforge_serving_model_info{model}` is 1 for the model that serves.
+    `ragforge_model_migrations{status}` counts migrations, and
+    `ragforge_model_migration_documents{state}` says how far the index of the open one's
+    candidate is: `indexed`, `quarantined`, or `pending`. All are zero without an open one.
 
 Stored records (`ragforge_stored_records{kind}`)
     One of `versions` (document_versions), `normalizations` (normalized_documents),
@@ -89,6 +96,7 @@ import time
 from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass, field
 from typing import Any
+from uuid import UUID
 from weakref import WeakKeyDictionary
 
 import structlog
@@ -97,6 +105,7 @@ from prometheus_client.registry import REGISTRY, Collector, CollectorRegistry
 from sqlalchemy import Connection, Engine, text
 
 from ragforge.config import Settings
+from ragforge.embeddings.serving import promoted_model
 from ragforge.lakehouse import ledger
 
 logger = structlog.get_logger()
@@ -145,6 +154,8 @@ LAKEHOUSE_TABLES = (
 """The tables of `ragforge.lakehouse.tables`, which needs the `lakehouse` extra to import."""
 COMMIT_STATES = ("retained", "expired")
 PIN_STATUSES = ("pinned", "diverged", "released")
+MIGRATION_STATUSES = ("building", "evaluated", "promoted", "rolled_back", "cancelled")
+COVERAGE_STATES = ("indexed", "quarantined", "pending")
 
 STATE_METRICS: tuple[str, ...] = (
     "ragforge_state_scrape_success",
@@ -173,6 +184,9 @@ STATE_METRICS: tuple[str, ...] = (
     "ragforge_lakehouse_table_files",
     "ragforge_lakehouse_table_bytes",
     "ragforge_lakehouse_evaluation_pins",
+    "ragforge_serving_model_info",
+    "ragforge_model_migrations",
+    "ragforge_model_migration_documents",
 )
 """Every sample name the collector can expose, exactly as exposed."""
 
@@ -299,6 +313,35 @@ FROM lakehouse_commits c JOIN lakehouse_commit_tables t ON t.commit_id = c.commi
 WHERE c.commit_id = (SELECT max(commit_id) FROM lakehouse_commits)
 """
 _LAKEHOUSE_PINS = "SELECT status, count(*) FROM lakehouse_evaluation_pins GROUP BY 1"
+_MIGRATIONS = "SELECT status, count(*) FROM model_migrations GROUP BY 1"
+_OPEN_CANDIDATE = """
+SELECT candidate_model_id FROM model_migrations WHERE status IN ('building', 'evaluated')
+"""
+# Counts documents, where the migration itself counts the one chunk set retrieval uses of each.
+_CANDIDATE_COVERAGE = """
+WITH per_document AS (
+    SELECT s.document_id,
+        bool_or(EXISTS (
+            SELECT 1 FROM lineage_edges l WHERE l.parent_type = 'embedding_set'
+                AND l.parent_id = CAST(e.embedding_set_id AS text)
+                AND l.child_type = 'vector_collection' AND l.transformation = :transformation
+        )) AS indexed,
+        bool_or(EXISTS (
+            SELECT 1 FROM quarantine_records q WHERE q.chunk_set_id = s.chunk_set_id
+                AND q.stage = 'embedding' AND q.fingerprint = CAST(:embedding AS text)
+        )) AS quarantined
+    FROM chunk_sets s
+    JOIN documents d ON d.document_id = s.document_id AND d.current_version_id = s.version_id
+        AND d.lifecycle_state = 'active'
+    LEFT JOIN embedding_sets e
+        ON e.chunk_set_id = s.chunk_set_id AND e.fingerprint = CAST(:embedding AS text)
+    WHERE s.fingerprint = CAST(:chunking AS text)
+    GROUP BY s.document_id
+)
+SELECT count(*) FILTER (WHERE indexed), count(*) FILTER (WHERE NOT indexed AND quarantined),
+    count(*) FILTER (WHERE NOT indexed AND NOT quarantined)
+FROM per_document
+"""
 _KIND_LAYER = {
     "versions": "bronze",
     "normalizations": "silver",
@@ -309,13 +352,19 @@ _KIND_LAYER = {
 
 @dataclass(frozen=True)
 class _Defaults:
-    """Fingerprints of the default stage configurations; None when one cannot be resolved."""
+    """Fingerprints of the default stage configurations; None when one cannot be resolved.
+
+    `embedding` has the fingerprint of every registered model by its ID, because which one
+    serves can change while the process runs. `model` is the configured default's ID.
+    """
 
     mimes: tuple[str, ...] = ()
     normalization: tuple[str, ...] = ()
     chunking: str | None = None
     analyzer: str | None = None
-    embedding: str | None = None
+    embedding: Mapping[UUID, str] = field(default_factory=dict)
+    models: Mapping[UUID, str] = field(default_factory=dict)
+    model: UUID | None = None
     transformation: str = ""
 
 
@@ -352,6 +401,9 @@ class _Operations:
     deliveries: Mapping[tuple[str, str], int] = field(default_factory=dict)
     dead_letters: Mapping[str, int] = field(default_factory=dict)
     lakehouse: _Lakehouse = field(default_factory=_Lakehouse)
+    serving_model: str | None = None
+    migrations: Mapping[str, int] = field(default_factory=dict)
+    migration_documents: Mapping[str, int] = field(default_factory=dict)
 
 
 @dataclass(frozen=True)
@@ -379,7 +431,7 @@ def _default_configurations(settings: Settings) -> _Defaults:
     """
 
     from ragforge.domain.identity import configuration_fingerprint
-    from ragforge.embeddings.embedding_sets import embedding_configuration
+    from ragforge.embeddings.embedding_sets import embedding_configuration, model_identity
     from ragforge.embeddings.indexing import TRANSFORMATION
     from ragforge.embeddings.models import default_registry as embedders
     from ragforge.embeddings.validation import DEFAULT_INPUT_RULES, DEFAULT_VECTOR_RULES
@@ -423,17 +475,25 @@ def _default_configurations(settings: Settings) -> _Defaults:
             "state_defaults_unavailable", stage="chunking", error_type=type(error).__name__
         )
     analyzer: str | None = DEFAULT_ANALYZER.analyzer_version
-    embedding: str | None = None
+    embedding: dict[UUID, str] = {}
+    names: dict[UUID, str] = {}
+    default: UUID | None = None
     try:
-        model = embedders(settings).resolve()
-        embedding = configuration_fingerprint(
-            embedding_configuration(model, DEFAULT_INPUT_RULES, DEFAULT_VECTOR_RULES)
-        )
+        registry = embedders(settings)
+        for model in registry.models():
+            identity = model_identity(model)
+            names[identity] = model.model
+            embedding[identity] = configuration_fingerprint(
+                embedding_configuration(model, DEFAULT_INPUT_RULES, DEFAULT_VECTOR_RULES)
+            )
+        default = model_identity(registry.resolve())
     except Exception as error:
         logger.warning(
             "state_defaults_unavailable", stage="embedding", error_type=type(error).__name__
         )
-    return _Defaults(tuple(mimes), tuple(prints), chunking, analyzer, embedding, TRANSFORMATION)
+    return _Defaults(
+        tuple(mimes), tuple(prints), chunking, analyzer, embedding, names, default, TRANSFORMATION
+    )
 
 
 def _int(value: object) -> int:
@@ -482,6 +542,7 @@ class StateCollector(Collector):
         self._failed_until = 0.0
         self._duration = 0.0
         self._warned = False
+        self._unregistered = False
 
     def describe(self) -> Iterable[Metric]:
         """Metric families without samples. Never queries the database."""
@@ -572,6 +633,16 @@ class StateCollector(Collector):
             attempts[(stage, status)] = _int(row[2])
             _add(retries, stage, _int(row[3]))
         pending, oldest_pending = connection.execute(text(_OUTBOX)).one()
+        if self._defaults is None:
+            self._defaults = _default_configurations(self.settings)
+        promoted = promoted_model(connection)
+        serving = promoted[0] if promoted else self._defaults.model
+        if serving is not None and serving not in self._defaults.embedding:
+            if not self._unregistered:
+                logger.warning("serving_model_unregistered", model_id=str(serving))
+            self._unregistered = True
+        else:
+            self._unregistered = False
         return _Operations(
             runs=runs,
             running=running,
@@ -585,7 +656,7 @@ class StateCollector(Collector):
             retries=retries,
             quarantine={str(row[0]): _int(row[1]) for row in connection.execute(text(_QUARANTINE))},
             documents={str(row[0]): _int(row[1]) for row in connection.execute(text(_DOCUMENTS))},
-            backlog=self._load_backlog(connection),
+            backlog=_load_backlog(connection, self._defaults, serving),
             outbox_pending=_int(pending),
             outbox_oldest=_float(oldest_pending),
             deliveries={
@@ -596,34 +667,62 @@ class StateCollector(Collector):
                 str(row[0]): _int(row[1]) for row in connection.execute(text(_DEAD_LETTERS))
             },
             lakehouse=_load_lakehouse(connection),
+            serving_model=promoted[1]
+            if promoted
+            else self._defaults.models.get(serving)
+            if serving
+            else None,
+            migrations={str(row[0]): _int(row[1]) for row in connection.execute(text(_MIGRATIONS))},
+            migration_documents=_load_migration(connection, self._defaults),
         )
 
-    def _load_backlog(self, connection: Connection) -> dict[str, int]:
-        if self._defaults is None:
-            self._defaults = _default_configurations(self.settings)
-        defaults = self._defaults
-        if not defaults.normalization:
-            return {}
-        row = connection.execute(
-            text(_BACKLOG),
-            {
-                "mimes": list(defaults.mimes),
-                "fingerprints": list(defaults.normalization),
-                "chunking": defaults.chunking or "",
-                "analyzer": defaults.analyzer or "",
-                "embedding": defaults.embedding or "",
-                "transformation": defaults.transformation,
-            },
-        ).one()
-        counts = dict(zip(BACKLOG_STAGES, (_int(value) for value in row), strict=True))
-        resolved = {"normalization"}
-        if defaults.chunking:
-            resolved |= {"chunking"}
-            if defaults.analyzer:
-                resolved.add("lexical_indexing")
-            if defaults.embedding:
-                resolved |= {"embedding", "indexing"}
-        return {stage: count for stage, count in counts.items() if stage in resolved}
+
+def _load_backlog(
+    connection: Connection, defaults: _Defaults, model: UUID | None
+) -> dict[str, int]:
+    """Documents due per stage, with `model` for embedding and indexing."""
+
+    if not defaults.normalization:
+        return {}
+    embedding = defaults.embedding.get(model) if model else None
+    row = connection.execute(
+        text(_BACKLOG),
+        {
+            "mimes": list(defaults.mimes),
+            "fingerprints": list(defaults.normalization),
+            "chunking": defaults.chunking or "",
+            "analyzer": defaults.analyzer or "",
+            "embedding": embedding or "",
+            "transformation": defaults.transformation,
+        },
+    ).one()
+    counts = dict(zip(BACKLOG_STAGES, (_int(value) for value in row), strict=True))
+    resolved = {"normalization"}
+    if defaults.chunking:
+        resolved |= {"chunking"}
+        if defaults.analyzer:
+            resolved.add("lexical_indexing")
+        if embedding:
+            resolved |= {"embedding", "indexing"}
+    return {stage: count for stage, count in counts.items() if stage in resolved}
+
+
+def _load_migration(connection: Connection, defaults: _Defaults) -> dict[str, int]:
+    """How far the open migration's candidate index is; empty without an open migration."""
+
+    candidate = connection.scalar(text(_OPEN_CANDIDATE))
+    embedding = defaults.embedding.get(candidate) if candidate else None
+    if embedding is None or defaults.chunking is None:
+        return {}
+    row = connection.execute(
+        text(_CANDIDATE_COVERAGE),
+        {
+            "chunking": defaults.chunking,
+            "embedding": embedding,
+            "transformation": defaults.transformation,
+        },
+    ).one()
+    return dict(zip(COVERAGE_STATES, (_int(value) for value in row), strict=True))
 
 
 def _load_storage(connection: Connection) -> _Storage:
@@ -739,6 +838,19 @@ def _families() -> dict[str, Family]:
         GaugeMetricFamily(
             "ragforge_lakehouse_evaluation_pins", "Evaluation pins", labels=["status"]
         ),
+        GaugeMetricFamily(
+            "ragforge_serving_model_info",
+            "Always 1; labelled with the embedding model that serves",
+            labels=["model"],
+        ),
+        GaugeMetricFamily(
+            "ragforge_model_migrations", "Embedding model migrations", labels=["status"]
+        ),
+        GaugeMetricFamily(
+            "ragforge_model_migration_documents",
+            "Documents by their state in the open migration's candidate index",
+            labels=["state"],
+        ),
     ]
     return {family.name: family for family in families}
 
@@ -819,6 +931,16 @@ def _samples(operations: _Operations, storage: _Storage) -> list[Family]:
     for status in PIN_STATUSES:
         families["ragforge_lakehouse_evaluation_pins"].add_metric(
             [status], lakehouse.pins.get(status, 0)
+        )
+    if operations.serving_model is not None:
+        families["ragforge_serving_model_info"].add_metric([operations.serving_model], 1)
+    for status in MIGRATION_STATUSES:
+        families["ragforge_model_migrations"].add_metric(
+            [status], operations.migrations.get(status, 0)
+        )
+    for state in COVERAGE_STATES:
+        families["ragforge_model_migration_documents"].add_metric(
+            [state], operations.migration_documents.get(state, 0)
         )
     del (
         families["ragforge_state_scrape_success"],

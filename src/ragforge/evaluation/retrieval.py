@@ -143,6 +143,9 @@ class RetrievalEvaluator:
         self, dataset: Dataset, template: RetrievalRequest, k: int, record: bool
     ) -> EvaluationReport:
         plan = self.retrieval.plan(template)
+        if plan.model is not None:
+            # A promotion in the middle must not mix two models in one evaluation.
+            template = template.model_copy(update={"model": plan.model.model})
         with self.retrieval.engine.connect() as connection:
             corpus = self.retrieval.corpus(connection, plan)
         results: list[QueryResult] = []

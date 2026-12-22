@@ -8,6 +8,15 @@ heterogeneous knowledge for RAG systems.
 See [RAGForge_Blueprint.md](RAGForge_Blueprint.md) for the project blueprint and
 [IMPLEMENTATION_PLAN.md](IMPLEMENTATION_PLAN.md) for the delivery plan.
 
+To see it work, start the services and run the [showcase](docs/showcase.md). It ingests a
+corpus, changes 2% of it, migrates to another embedding model and back, kills a worker,
+recovers, and checks every claim it makes. It cleans up after itself:
+
+```powershell
+docker compose --profile streaming up -d --wait
+uv run ragforge demo run
+```
+
 ## Status
 
 | Milestone | Scope | State |
@@ -22,9 +31,10 @@ See [RAGForge_Blueprint.md](RAGForge_Blueprint.md) for the project blueprint and
 | M7 | Traces, metrics, dashboards, alerts, and runbooks | Done |
 | M8 | Event-driven processing: outbox, idempotent consumers, retries, and dead letters | Done |
 | M9 | Iceberg lakehouse: time travel to evaluated corpora, schema evolution, dbt validation, maintenance | Done |
+| M10 | Embedding model migration with evidence and rollback, verifiable lineage, and a scripted showcase | Done |
 
-On 2026-12-22, Ruff and strict mypy (84 source files) passed, along with 325 unit
-tests and 156 integration tests run locally against PostgreSQL 17, MinIO, Qdrant
+On 2026-12-22, Ruff and strict mypy (94 source files) passed, along with 359 unit, 184
+integration, and 2 end-to-end tests, run locally against PostgreSQL 17, MinIO, Qdrant
 1.15.4, and Redpanda v26.2.8. promtool validated the alert rules.
 [DEVELOPMENT_LOG.md](DEVELOPMENT_LOG.md) records what each milestone was verified against.
 
@@ -55,9 +65,14 @@ $env:RAGFORGE_TEST_QDRANT_URL = "http://localhost:6333"
 uv run pytest tests/integration
 ```
 
-Two integration tests also need Redpanda, and are skipped without it. Start it with
-`docker compose --profile streaming up -d --wait`, and set
-`$env:RAGFORGE_TEST_KAFKA_BOOTSTRAP = "localhost:19092"`.
+Two integration tests and the end-to-end test also need Redpanda, and are skipped without
+it:
+
+```powershell
+docker compose --profile streaming up -d --wait
+$env:RAGFORGE_TEST_KAFKA_BOOTSTRAP = "localhost:19092"
+uv run pytest tests/e2e
+```
 
 The migration command is safe to run again after the database reaches the
 current revision. Stop local services with `docker compose down`; named volumes
@@ -319,3 +334,40 @@ uv run ragforge lakehouse corpus <evaluation-uuid> --output corpus.jsonl
 `evolve` and `backfill` change table schemas without a reset, and `maintain` compacts
 files and expires old snapshots. See [docs/lakehouse.md](docs/lakehouse.md) and
 [ADR-017](docs/adrs/017-one-way-lakehouse.md).
+
+## M10 model migration, lineage, and showcase
+
+Replace the embedding model that serves without touching its index, and only with evidence:
+
+```powershell
+uv run ragforge models list
+uv run ragforge models migrate subword-hashing
+uv run ragforge models build
+uv run ragforge models evaluate examples/retrieval/ragforge-docs.jsonl
+uv run ragforge models promote --note "report passed"
+uv run ragforge models rollback --note "going back"
+```
+
+The candidate gets vectors and a Qdrant collection of its own. `evaluate` measures both models on
+the same questions, corpus, and retrieval configurations and stores the report. PostgreSQL refuses
+a promotion without a report that passed. A promotion or rollback takes effect for the next query
+of every process, without a restart. See [docs/model-migration.md](docs/model-migration.md) and
+[ADR-018](docs/adrs/018-evidence-based-model-promotion.md).
+
+Trace any hit back to the original bytes. `--verify` proves each step from the stored data, for
+example by parsing the original again:
+
+```powershell
+uv run ragforge retrieve "exponential backoff" --json
+uv run ragforge lineage <retrieval-run-uuid> --rank 1 --verify
+curl.exe "http://127.0.0.1:8000/retrieval-runs/<retrieval-run-uuid>/hits/1/lineage?verify=true"
+```
+
+See [docs/lineage.md](docs/lineage.md). The showcase, its deterministic corpus, and the load
+generator are described in [docs/showcase.md](docs/showcase.md):
+
+```powershell
+uv run ragforge demo run --documents 200
+uv run ragforge demo corpus .\data\corpus --documents 1000
+uv run ragforge demo load --url http://localhost:8000 --upload .\data\corpus --questions .\data\corpus\questions.jsonl
+```

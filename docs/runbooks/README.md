@@ -1,6 +1,6 @@
 # Runbooks
 
-One runbook per family of alerts. Every alert in
+One runbook per family of alerts, and two for operations. Every alert in
 `infrastructure/prometheus/rules/alerts.yml` has a `runbook_url` annotation that points
 at one of these files.
 
@@ -12,6 +12,8 @@ at one of these files.
 | [quarantine-spike.md](quarantine-spike.md) | `RagforgeQuarantineSpike` | Why are documents suddenly being rejected? |
 | [event-delivery.md](event-delivery.md) | `RagforgeOutboxNotDraining`, `RagforgeDeadLettersOpen` | Why are events not published, or given up on? |
 | [lakehouse.md](lakehouse.md) | `RagforgeLakehouseSyncStale`, `RagforgeLakehouseRunFailed`, `RagforgeLakehouseCorpusNotReproducible` | Why is the lakehouse behind or failing, and how is it repaired? |
+| [model-migration.md](model-migration.md) | none | How is an embedding model rolled back, and why is a promotion refused? |
+| [recovery.md](recovery.md) | none | How are stores restored, indexes rebuilt, events replayed, and documents backfilled? |
 
 ## Where to look
 

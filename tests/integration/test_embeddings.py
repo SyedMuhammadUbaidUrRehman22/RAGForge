@@ -419,7 +419,10 @@ def test_api_embed_inspect_and_errors(
         page = client.get(f"/embedding-sets/{embedding_set_id}/vectors?offset=1&limit=2").json()
         assert [v["chunk_index"] for v in page] == [1, 2] and len(page[0]["vector"]) == 384
         assert client.post(f"/chunk-sets/{source}/embed").json()["outcome"] == "unchanged"
-        assert [m["model"] for m in client.get("/embedders").json()] == ["hashing@1"]
+        assert [m["model"] for m in client.get("/embedders").json()] == [
+            "hashing@1",
+            "subword-hashing@1",
+        ]
         assert [m["model_id"] for m in client.get("/embedding/models").json()] == [body["model_id"]]
         indexed = client.post(f"/embedding-sets/{embedding_set_id}/index").json()
         assert (indexed["outcome"], indexed["point_count"]) == ("created", body["vector_count"])

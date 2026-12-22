@@ -21,6 +21,8 @@ The executable version-one contracts live in `ragforge.domain.contracts`.
 | `LineageEdge` | Explicit provenance between records |
 | `RetrievalQuery`, `RetrievalHit`, `RetrievalRun` | Stable retrieval request/result lineage |
 | `EvaluationExample` | Versioned relevance expectations |
+| `ModelMigration`, `MigrationTransition` | Replacing the serving embedding model: both models, status, and every transition with its correlation ID and note |
+| `MigrationReport`, `ConfigurationComparison` | The stored evidence of a promotion: one dataset and corpus digest, metrics of both models per configuration, verdict |
 
 Identity rules:
 
@@ -132,3 +134,13 @@ version only adds optional columns or widens a type, `record_version` tells whic
 wrote a row, and a commit keeps the schema of its time. Reports of lakehouse operations live
 with their modules in `ragforge.lakehouse`. Run subjects of the `lakehouse_*` stages have
 `input_type` `corpus` and `input_id` `lakehouse`. See [lakehouse.md](lakehouse.md).
+
+## Version-one changes in M10
+
+Migration 0011 adds `model_migrations`, `model_migration_reports`,
+`model_migration_evaluations`, `model_migration_transitions`, and `serving_models`, whose
+latest row names the model that serves. A migration can be `promoted` only with a passing
+report of its own, which a foreign key enforces. `Lineage` in
+`ragforge.orchestration.lineage` is the response of the lineage endpoints. The five tables hold
+decisions, so the downgrade refuses while a migration exists. No existing contract changed.
+See [model-migration.md](model-migration.md) and [lineage.md](lineage.md).

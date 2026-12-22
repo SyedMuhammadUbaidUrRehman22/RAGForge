@@ -69,6 +69,7 @@ flowchart LR
     EmbedDecision -->|yes| Vectors[(embedding set and content-addressed vectors)]
     EmbedDecision -->|no| Quarantine
     Vectors -->|verify, upsert missing points| Index[(Qdrant: one collection per model)]
+    Serving[(serving_models: latest promotion)] -->|which model| Retrieval
     Gold -->|verify digest, analyze new texts| Lexical[(lexical postings)]
     Query[Query] --> Retrieval{BM25 / vector / hybrid + rerank}
     Lexical --> Retrieval
@@ -133,3 +134,18 @@ transaction. Readers go through a commit. A recorded evaluation is pinned to the
 whose corpus has the digest it measured, so that corpus can be read again after the
 documents changed. DuckDB and dbt query and validate the tables. See
 [lakehouse.md](lakehouse.md) and [ADR-017](adrs/017-one-way-lakehouse.md).
+
+## Model migration and lineage
+
+The embedding model that serves is a decision recorded in PostgreSQL, not a setting of each
+process. A migration embeds the corpus with a candidate into a collection of its own, compares
+both models on the same questions and corpus, and is promoted only with a stored report that
+passed. Promotion and rollback append a row to `serving_models`, which every process reads per
+request. The incumbent's index is never written, so going back is immediate. See
+[model-migration.md](model-migration.md) and
+[ADR-018](adrs/018-evidence-based-model-promotion.md).
+
+`ragforge lineage` follows a recorded hit back through index, embedding, chunk, and Silver
+artifact to the original bytes, names the version of every transformation, and can prove each
+step from the stored data ([lineage.md](lineage.md)). `ragforge demo run` demonstrates all of it,
+failures included ([showcase.md](showcase.md)).

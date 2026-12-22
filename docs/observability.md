@@ -143,7 +143,7 @@ They cover work done by any process (API, CLI, or Dagster):
 | `ragforge_pipeline_runs_running{stage}`, `ragforge_pipeline_runs_stalled{stage}` | running runs, and those running past the stalled threshold |
 | `ragforge_pipeline_oldest_running_seconds{stage}` | age of the oldest running run |
 | `ragforge_pipeline_last_success_timestamp_seconds{stage}` | time of the last succeeded run |
-| `ragforge_backlog_documents{stage}` | queue depth: current versions ready for a stage but without its output |
+| `ragforge_backlog_documents{stage}` | queue depth: current versions ready for a stage but without its output; embedding and indexing follow the serving model |
 | `ragforge_documents{lifecycle_state}` | documents by state |
 | `ragforge_stored_records{kind}`, `ragforge_storage_bytes{layer}` | storage growth per artifact kind and per layer (bronze, silver, gold, vectors) |
 | `ragforge_outbox_pending`, `ragforge_outbox_oldest_pending_seconds` | due events that no relay has published, and how long the oldest has been due (M8) |
@@ -154,6 +154,9 @@ They cover work done by any process (API, CLI, or Dagster):
 | `ragforge_lakehouse_commits{state}` | commits: `retained` (readable) and `expired` |
 | `ragforge_lakehouse_table_rows{table}`, `ragforge_lakehouse_table_files{table}`, `ragforge_lakehouse_table_bytes{table}` | rows, data files, and data file bytes of each table in the latest commit |
 | `ragforge_lakehouse_evaluation_pins{status}` | recorded evaluations: `pinned`, `diverged`, `released` |
+| `ragforge_serving_model_info{model}` | 1 for the embedding model that serves (M10) |
+| `ragforge_model_migrations{status}` | model migrations by status |
+| `ragforge_model_migration_documents{state}` | documents of the open migration's candidate index: `indexed`, `quarantined`, `pending` |
 | `ragforge_state_scrape_success`, `ragforge_state_scrape_duration_seconds` | whether the state queries succeeded, and how long they took |
 
 The `_total` counts come from rows that are never deleted, so they behave as
@@ -184,8 +187,8 @@ every 30 s.
   storage, vector index, and model calls; retrieval.
 - **RAGForge / Pipeline:** throughput and failures by stage, retries,
   quarantine, backlog, stalled runs, storage growth, embeddings,
-  reconciliation, events, and the lakehouse. Its two Iceberg operation panels
-  stay empty unless a scraped process works on the lakehouse.
+  reconciliation, events, the lakehouse, and embedding models. Its two Iceberg
+  operation panels stay empty unless a scraped process works on the lakehouse.
 
 ## Alerts and runbooks
 

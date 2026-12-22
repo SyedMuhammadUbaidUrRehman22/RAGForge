@@ -96,6 +96,7 @@ How an asset reports its result:
 | `date_backfill_job` | daily partitions (UTC, from 2024-01-01); every stage after ingestion for each document whose current version was ingested that day (`refresh_sources: true` re-reads sources first); adds missing document partitions and logs a materialization for each created output |
 | `reconciliation_job` | config `repair`, `checks`, `abandoned_after_seconds` |
 | `ingestion_job` | config `paths`: files or directories to ingest |
+| `model_migration_build_job` | embeds the corpus with the candidate of the open [model migration](model-migration.md); config `limit`. Evaluating and promoting stay an operator's decision |
 | `retrieval_evaluation_job` | the evaluation asset, then `lakehouse_export`, so the measured corpus is exported before it changes |
 | `lakehouse_export_job` | `lakehouse_export` alone |
 | `lakehouse_validation_job` | dbt models and data tests on the latest complete commit |
@@ -326,7 +327,7 @@ Besides the per-stage metrics, which also count `reconciliation` runs:
 - Reconciliation reads every point ID of each collection per pass, which is
   fine for thousands of chunks but not for millions.
 - The pipeline and backfills use default configurations: the default chunking
-  configuration and the configured or selected embedding model. Other
+  configuration and the serving or selected embedding model. Other
   configurations are still run explicitly per stage.
 - The date backfill selects by current version creation time. A document
   re-ingested later moves to the later day.

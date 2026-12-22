@@ -39,6 +39,7 @@ import orjson
 from sqlalchemy import text
 
 from ragforge.config import Settings, get_settings
+from ragforge.domain.errors import ConflictError
 from ragforge.evaluation.chunking import corpus_files
 from ragforge.evaluation.retrieval import STANDARD_CONFIGURATIONS, RetrievalEvaluator, load_dataset
 from ragforge.observability import configure_logging
@@ -49,6 +50,7 @@ from ragforge.observability.tracing import (
     flush_tracing,
     span,
 )
+from ragforge.orchestration.model_migration import ModelMigrations
 from ragforge.orchestration.pipeline import (
     STAGES,
     DocumentPipeline,
@@ -112,6 +114,10 @@ class Platform:
     @cached_property
     def retrieval(self) -> RetrievalService:
         return RetrievalService(self.services.engine, self.services.indexing.client, self.settings)
+
+    @cached_property
+    def migrations(self) -> ModelMigrations:
+        return ModelMigrations(self.services, self.retrieval)
 
     @cached_property
     def lakehouse(self) -> "Lakehouse":
@@ -494,6 +500,41 @@ def reconcile(context: dg.OpExecutionContext) -> None:
 
 @dg.op(
     required_resource_keys={RESOURCE},
+    config_schema={
+        "limit": dg.Field(
+            dg.Noneable(int), default_value=None, description="Index at most this many documents"
+        )
+    },
+)
+def build_candidate(context: dg.OpExecutionContext) -> None:
+    """Embed the corpus with the candidate of the open model migration, in its own index."""
+
+    migrations = _platform(context).migrations
+    with step_scope(context, {"dagster.op": "build_candidate"}) as correlation:
+        try:
+            report = migrations.build(
+                migrations.open_migration(),
+                limit=context.op_config["limit"],
+                correlation_id=correlation,
+            )
+        except (ConflictError, ValueError) as error:
+            raise dg.Failure(description=str(error), allow_retries=False) from error
+    context.log.info(
+        f"{report.model}: {report.built} documents indexed, {report.quarantined} quarantined, "
+        f"{report.vectors_generated} vectors generated, {report.coverage.pending} pending"
+    )
+    if report.failures:
+        raise dg.Failure(
+            description=f"{len(report.failures)} documents failed",
+            metadata={
+                "failed_documents": [str(failure.document_id) for failure in report.failures],
+                "error_types": sorted({failure.error_type for failure in report.failures}),
+            },
+        )
+
+
+@dg.op(
+    required_resource_keys={RESOURCE},
     config_schema={"paths": dg.Field([str], description="Files or directories to ingest")},
 )
 def ingest_paths(context: dg.OpExecutionContext) -> None:
@@ -508,10 +549,11 @@ def ingest_paths(context: dg.OpExecutionContext) -> None:
 
 
 def operation_jobs(policy: dg.RetryPolicy | None) -> list[dg.JobDefinition]:
-    """The backfill, reconciliation, and ingestion jobs, retrying transient failures.
+    """The backfill, reconciliation, ingestion, and model migration jobs, which retry.
 
     Each op is idempotent: a retried backfill skips checkpointed documents, a
-    retried reconciliation converges, and re-ingesting unchanged files is a no-op.
+    retried reconciliation converges, re-ingesting unchanged files is a no-op, and a
+    retried migration build continues with the documents its index still lacks.
     """
 
     @dg.job(
@@ -540,7 +582,16 @@ def operation_jobs(policy: dg.RetryPolicy | None) -> list[dg.JobDefinition]:
     def ingestion_job() -> None:
         ingest_paths()
 
-    return [date_backfill_job, reconciliation_job, ingestion_job]
+    @dg.job(
+        name="model_migration_build_job",
+        op_retry_policy=policy,
+        description="Re-embed the corpus with the candidate of the open model migration. "
+        "Evaluation and promotion stay decisions of an operator.",
+    )
+    def model_migration_build_job() -> None:
+        build_candidate()
+
+    return [date_backfill_job, reconciliation_job, ingestion_job, model_migration_build_job]
 
 
 def lakehouse_jobs(policy: dg.RetryPolicy | None) -> list[dg.JobDefinition]:
@@ -751,7 +802,7 @@ def build_definitions(
 
     settings = settings or get_settings()
     policy = policy or retry_policy(settings)
-    backfill, reconciliation, ingestion = operation_jobs(policy)
+    backfill, reconciliation, ingestion, migration = operation_jobs(policy)
     exports = lakehouse_assets(policy)
     lakehouse = lakehouse_jobs(policy)
     return dg.Definitions(
@@ -763,6 +814,7 @@ def build_definitions(
             backfill,
             reconciliation,
             ingestion,
+            migration,
             *([lakehouse_export_job] if exports else []),
             *lakehouse,
         ],
