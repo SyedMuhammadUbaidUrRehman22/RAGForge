@@ -2,7 +2,7 @@
 
 from datetime import datetime
 from enum import StrEnum
-from typing import Annotated, Any
+from typing import Annotated, Any, Literal
 from uuid import UUID
 
 from pydantic import BaseModel, ConfigDict, Field, JsonValue
@@ -343,3 +343,59 @@ class EvaluationExample(Contract):
     relevant_chunk_ids: list[UUID] = Field(default_factory=list)
     # Exact passages: a chunk of a relevant document is relevant when it contains one.
     relevant_evidence: list[str] = Field(default_factory=list)
+
+
+LakehouseOperation = Literal["sync", "evolve", "backfill", "compact"]
+
+
+class LakehouseTableState(Contract):
+    """One Iceberg table as of one lakehouse commit."""
+
+    table: str
+    table_uuid: UUID
+    snapshot_id: int
+    schema_version: int = Field(ge=1)
+    row_count: int = Field(ge=0)
+    file_count: int = Field(ge=0)
+    total_bytes: int = Field(ge=0)
+    added_rows: int = Field(ge=0, description="Rows this commit wrote to the table")
+    content_sha256: Sha256 | None = None  # state tables only: digest of their rows
+
+
+class LakehouseCommit(Contract):
+    """One consistent set of table snapshots.
+
+    Iceberg commits tables one at a time, so only a snapshot that a commit names counts.
+    `source_time` is when PostgreSQL was read; `complete` says nothing was left to export.
+    """
+
+    commit_id: int
+    run_id: UUID
+    operation: LakehouseOperation
+    complete: bool
+    source_time: datetime
+    created_at: datetime
+    expired_at: datetime | None = None
+    tables: dict[str, LakehouseTableState]
+
+
+class EvaluationPin(Contract):
+    """Which lakehouse commit reproduces the corpus an evaluation run measured.
+
+    `pinned`: the corpus digest recomputed from `commit_id` equals the recorded one.
+    `diverged`: no commit reproduces it, because the corpus changed before it was exported.
+    `released`: an operator gave the commit up to snapshot retention.
+    """
+
+    evaluation_run_id: UUID
+    status: Literal["pinned", "diverged", "released"]
+    commit_id: int | None = None
+    corpus_sha256: Sha256
+    chunking_fingerprint: Sha256
+    analyzer: str
+    model_id: UUID | None = None
+    chunk_set_count: int | None = Field(default=None, ge=0)
+    chunk_count: int | None = Field(default=None, ge=0)
+    note: str | None = None
+    created_at: datetime
+    updated_at: datetime

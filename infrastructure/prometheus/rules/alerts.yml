@@ -128,7 +128,8 @@ groups:
     rules:
       - alert: RagforgePipelineRunsStalled
         # The state metrics already count only runs older than RAGFORGE_STALLED_RUN_SECONDS
-        # (default 30 minutes), so a short for: only filters scrape noise.
+        # (default 30 minutes), so a short for: only filters scrape noise. Lakehouse stages
+        # are included: a stuck lakehouse run holds the lock every other writer waits for.
         expr: ragforge_pipeline_runs_stalled > 0
         for: 5m
         labels:
@@ -194,3 +195,64 @@ groups:
           summary: "Consumer {{ $labels.consumer }} has dead letters"
           description: "{{ $value | printf \"%.0f\" }} events of {{ $labels.consumer }} await replay or discard."
           runbook_url: https://github.com/SyedMuhammadUbaidUrRehman22/RAGForge/blob/main/docs/runbooks/event-delivery.md
+
+  - name: ragforge-lakehouse
+    rules:
+      - alert: RagforgeLakehouseSyncStale
+        # Records wait for export and nothing has brought the lakehouse up to date for 6 hours.
+        # The age is of the latest commit's view of PostgreSQL. A sync that finds nothing new
+        # commits nothing, so after a quiet period that age is high the moment a record arrives:
+        # a sync that succeeded in the last 6 hours therefore also keeps the alert quiet. Before
+        # the first commit there is no timestamp series, so an unused lakehouse never alerts.
+        expr: |
+          (
+            time() - max(ragforge_lakehouse_source_timestamp_seconds) > 21600
+            and
+            sum(ragforge_lakehouse_pending_records) > 0
+          )
+          unless
+          time() - max(ragforge_pipeline_last_success_timestamp_seconds{stage="lakehouse_sync"}) < 21600
+        for: 15m
+        labels:
+          severity: warning
+        annotations:
+          summary: The lakehouse is behind PostgreSQL
+          description: "Records are waiting for export, and the latest lakehouse commit read PostgreSQL {{ $value | humanizeDuration }} ago."
+          runbook_url: https://github.com/SyedMuhammadUbaidUrRehman22/RAGForge/blob/main/docs/runbooks/lakehouse.md
+
+      - alert: RagforgeLakehouseRunFailed
+        # The latest run of a scheduled lakehouse stage failed. They run hourly or daily, so
+        # RagforgePipelineStageFailureRatio, which needs 3 failures in 30 minutes, never sees
+        # them. A sync counts only after 6 hours without a success: one failed hourly run is
+        # not worth a page, but a sync that fails after exporting everything else keeps the
+        # source time recent, so RagforgeLakehouseSyncStale alone would miss it.
+        expr: |
+          ragforge_pipeline_open_failures{stage=~"lakehouse_(validation|maintenance)"} > 0
+          or
+          (
+            ragforge_pipeline_open_failures{stage="lakehouse_sync"} > 0
+            unless on (stage)
+            time() - ragforge_pipeline_last_success_timestamp_seconds{stage="lakehouse_sync"} < 21600
+          )
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: "The last {{ $labels.stage }} run failed"
+          description: "The latest {{ $labels.stage }} run failed, and no run of it has succeeded since."
+          runbook_url: https://github.com/SyedMuhammadUbaidUrRehman22/RAGForge/blob/main/docs/runbooks/lakehouse.md
+
+      - alert: RagforgeLakehouseCorpusNotReproducible
+        # A pin became diverged in the last day. A diverged pin stays one for good, so the
+        # count only grows and its rise over the day's lowest value is the number of new ones.
+        expr: |
+          ragforge_lakehouse_evaluation_pins{status="diverged"}
+          - min_over_time(ragforge_lakehouse_evaluation_pins{status="diverged"}[1d])
+          > 0
+        for: 5m
+        labels:
+          severity: info
+        annotations:
+          summary: A recorded evaluation cannot be reproduced
+          description: "New diverged evaluation pins in the last day: {{ $value | printf \"%.0f\" }}. No lakehouse snapshot holds the corpus they measured."
+          runbook_url: https://github.com/SyedMuhammadUbaidUrRehman22/RAGForge/blob/main/docs/runbooks/lakehouse.md

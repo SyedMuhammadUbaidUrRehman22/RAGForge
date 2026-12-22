@@ -72,6 +72,17 @@ VECTOR_DURATION = Histogram(
     "ragforge_vector_operation_duration_seconds", "Vector-index operation duration", ("operation",)
 )
 
+LAKEHOUSE_OPERATIONS = Counter(
+    "ragforge_lakehouse_operations_total",
+    "Iceberg table operations by outcome (ok, error)",
+    ("operation", "outcome"),
+)
+LAKEHOUSE_DURATION = Histogram(
+    "ragforge_lakehouse_operation_duration_seconds",
+    "Iceberg table operation duration",
+    ("operation",),
+)
+
 MODEL_CALLS = Counter(
     "ragforge_model_calls_total",
     "Model calls by kind (embed_documents, embed_query, rerank) and outcome (ok, error)",
@@ -283,6 +294,21 @@ def observe_vector(
     with _observed(
         f"vector.{operation}", {"ragforge.collection": collection}, record, tolerate
     ) as current:
+        yield current
+
+
+@contextmanager
+def observe_lakehouse(operation: str, table: str) -> Iterator[Span]:
+    """Span `lakehouse.<operation>` plus metrics around one Iceberg table operation.
+
+    `operation` is a bounded name (load, create, append, replace, evolve, scan, ...).
+    """
+
+    def record(outcome: str, seconds: float) -> None:
+        LAKEHOUSE_OPERATIONS.labels(operation=operation, outcome=outcome).inc()
+        LAKEHOUSE_DURATION.labels(operation=operation).observe(seconds)
+
+    with _observed(f"lakehouse.{operation}", {"ragforge.table": table}, record, None) as current:
         yield current
 
 

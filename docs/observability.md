@@ -51,7 +51,9 @@ A correlation ID is a UUID, and its 32 hex digits are the trace ID.
   takes precedence for the trace ID, and the correlation ID then stays on every
   span as `ragforge.correlation_id`.
 - **CLI.** Each command is one trace. `--correlation-id` sets the ID on
-  `ingest`, `reprocess`, `build`, `backfill`, `reconcile`, and `retrieve`.
+  `ingest`, `reprocess`, `build`, `backfill`, `reconcile`, `retrieve`, and the
+  `lakehouse` commands that write (`sync`, `evolve`, `backfill`, `maintain`,
+  `validate`).
   On `runs`, the same option filters runs by that ID.
 - **Dagster.** A run uses its `ragforge/correlation_id` tag, else its run ID. The
   document sensor tags each run with the correlation ID of the ingestion run
@@ -85,6 +87,7 @@ The fastest way from a failure to its trace:
 | `model.<embed_documents/embed_query/rerank>` | `ragforge.model`, `ragforge.inputs` |
 | `retrieval.<retrieve/lexical/vector/fusion/rerank>` | method, limit, query length, hits; depth and candidates per method |
 | `reconciliation.<check>` | `ragforge.check`, `ragforge.repair`, findings, repairs |
+| `lakehouse.<operation>` | `ragforge.table` |
 | SQL statements (with the extra) | statement text, never bound values |
 
 A failed span has ERROR status and one `exception` event. The event holds the
@@ -119,6 +122,11 @@ the API for the scraped job:
 - Models: `ragforge_model_calls_total{model,kind,outcome}`,
   `ragforge_model_call_duration_seconds{model,kind}`,
   `ragforge_model_inputs_total{model,kind}`.
+- Lakehouse: `ragforge_lakehouse_operations_total{operation,outcome}` and
+  `ragforge_lakehouse_operation_duration_seconds{operation}`, one observation per
+  Iceberg table operation: load, create, append, replace, evolve, scan, plan,
+  rollback, tag, untag, expire, or inspect. Lakehouse work runs in the CLI and
+  Dagster, which Prometheus does not scrape.
 - The per-stage, retrieval, quarantine, embedding, and reconciliation metrics of
   M1 to M6, and `ragforge_build_info{version}`.
 
@@ -141,6 +149,11 @@ They cover work done by any process (API, CLI, or Dagster):
 | `ragforge_outbox_pending`, `ragforge_outbox_oldest_pending_seconds` | due events that no relay has published, and how long the oldest has been due (M8) |
 | `ragforge_event_deliveries{consumer,status}` | remembered event deliveries: `processing`, `retrying`, `processed`, `dead` |
 | `ragforge_dead_letters_open{consumer}` | dead letters waiting for a replay or a discard |
+| `ragforge_lakehouse_pending_records{table}` | records of PostgreSQL that the next sync exports, per history table |
+| `ragforge_lakehouse_source_timestamp_seconds` | when the latest lakehouse commit read PostgreSQL; no sample before the first commit |
+| `ragforge_lakehouse_commits{state}` | commits: `retained` (readable) and `expired` |
+| `ragforge_lakehouse_table_rows{table}`, `ragforge_lakehouse_table_files{table}`, `ragforge_lakehouse_table_bytes{table}` | rows, data files, and data file bytes of each table in the latest commit |
+| `ragforge_lakehouse_evaluation_pins{status}` | recorded evaluations: `pinned`, `diverged`, `released` |
 | `ragforge_state_scrape_success`, `ragforge_state_scrape_duration_seconds` | whether the state queries succeeded, and how long they took |
 
 The `_total` counts come from rows that are never deleted, so they behave as
@@ -148,9 +161,16 @@ counters. `ragforge_stored_records` and `ragforge_storage_bytes` are gauges: the
 fall when garbage collection deletes sets, vectors, and lexical texts.
 `ragforge_event_deliveries` is a gauge too, because finished deliveries expire. The
 event metrics are zero while events are off ([events.md](events.md)).
+The lakehouse series ([lakehouse.md](lakehouse.md)) are zero until the lakehouse is
+used, and need no lakehouse extra. A deleted document only changes the state tables,
+so it adds nothing to the pending records. The stage series include the stages
+`lakehouse_sync`, `lakehouse_evolution`, `lakehouse_backfill`,
+`lakehouse_maintenance`, and `lakehouse_validation`.
+
 The queries run in one read-only transaction with a statement timeout, and their
-results are cached for 5 s. The storage totals, which scan `chunks`, are cached
-for 60 s. When PostgreSQL is unreachable, the collector reports
+results are cached for 5 s. The storage totals, which scan `chunks`, and the
+pending lakehouse records, which scan the history tables' sources, are cached for
+60 s. When PostgreSQL is unreachable, the collector reports
 `ragforge_state_scrape_success 0` and the scrape still succeeds. The connect
 timeout makes that report arrive within Prometheus's 10 s scrape timeout.
 
@@ -164,11 +184,12 @@ every 30 s.
   storage, vector index, and model calls; retrieval.
 - **RAGForge / Pipeline:** throughput and failures by stage, retries,
   quarantine, backlog, stalled runs, storage growth, embeddings,
-  reconciliation, and events.
+  reconciliation, events, and the lakehouse. Its two Iceberg operation panels
+  stay empty unless a scraped process works on the lakehouse.
 
 ## Alerts and runbooks
 
-`infrastructure/prometheus/rules/alerts.yml` defines 14 alerts. Each one links to
+`infrastructure/prometheus/rules/alerts.yml` defines 17 alerts. Each one links to
 a runbook in [runbooks/](runbooks/README.md).
 
 | Runbook | Alerts |
@@ -178,6 +199,7 @@ a runbook in [runbooks/](runbooks/README.md).
 | [Stalled work](runbooks/stalled-work.md) | `RagforgePipelineRunsStalled`, `RagforgePipelineBacklogNotDraining` |
 | [Quarantine spike](runbooks/quarantine-spike.md) | `RagforgeQuarantineSpike` |
 | [Event delivery](runbooks/event-delivery.md) | `RagforgeOutboxNotDraining`, `RagforgeDeadLettersOpen` |
+| [Lakehouse](runbooks/lakehouse.md) | `RagforgeLakehouseSyncStale`, `RagforgeLakehouseRunFailed`, `RagforgeLakehouseCorpusNotReproducible` |
 
 The recording rules in `rules/recording.yml` define the ratios that both the
 alerts and the dashboards use. API traffic rules leave out `/metrics` and

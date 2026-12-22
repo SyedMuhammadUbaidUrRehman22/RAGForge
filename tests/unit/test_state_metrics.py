@@ -80,9 +80,17 @@ def populated(monkeypatch: pytest.MonkeyPatch) -> None:
         quarantine={stage: 1 for stage in stages},
         documents={"active": 2, "deleted": 1},
         backlog={stage: 1 for stage in BACKLOG_STAGES},
+        lakehouse=state._Lakehouse(
+            commits={"retained": 2, "expired": 1},
+            source_time=1.7e9,
+            tables={table: state._TableSize(1, 1, 10) for table in state.LAKEHOUSE_TABLES},
+            pins={"pinned": 1},
+        ),
     )
     storage = state._Storage(
-        {kind: 1 for kind in state.RECORD_KINDS}, {layer: 10 for layer in state.LAYERS}
+        {kind: 1 for kind in state.RECORD_KINDS},
+        {layer: 10 for layer in state.LAYERS},
+        {"chunks": 1},
     )
     monkeypatch.setattr(StateCollector, "_load_operations", lambda self, connection: operations)
     monkeypatch.setattr(state, "_load_storage", lambda connection: storage)
@@ -112,7 +120,18 @@ def test_state_metrics_lists_exactly_the_exposed_sample_names(
 def test_known_stages_cover_the_pipeline() -> None:
     from ragforge.orchestration.pipeline import STAGES
 
-    assert set(STAGES) | {"reconciliation"} == set(KNOWN_STAGES)
+    lakehouse = {
+        f"lakehouse_{operation}"
+        for operation in ("sync", "evolution", "backfill", "maintenance", "validation")
+    }
+    assert set(STAGES) | {"reconciliation"} | lakehouse == set(KNOWN_STAGES)
+
+
+def test_lakehouse_table_series_cover_the_iceberg_tables() -> None:
+    pytest.importorskip("pyiceberg", reason="needs the lakehouse extra")
+    from ragforge.lakehouse.tables import TABLES
+
+    assert tuple(table.name for table in TABLES) == state.LAKEHOUSE_TABLES
 
 
 def test_describe_does_not_touch_the_engine() -> None:

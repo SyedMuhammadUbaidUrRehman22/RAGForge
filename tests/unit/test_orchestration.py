@@ -1,5 +1,7 @@
 """M6 orchestration logic that needs no running services."""
 
+import subprocess
+import sys
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -86,12 +88,49 @@ def test_definitions_load_with_every_job_schedule_and_sensor() -> None:
         "retrieval_evaluation_job",
     }
     assets = {key.to_user_string() for key in defs.resolve_asset_graph().get_all_asset_keys()}
-    assert assets == {*definitions.ASSET_STAGES, "retrieval_evaluation"}
+    lakehouse = {"lakehouse_export"} if definitions.LAKEHOUSE_INSTALLED else set()
+    assert assets == {*definitions.ASSET_STAGES, "retrieval_evaluation", *lakehouse}
     assert defs.resolve_sensor_def("document_sensor") is not None
-    for name in ("daily_documents_schedule", "reconciliation_schedule", "evaluation_schedule"):
+    names = ["daily_documents_schedule", "reconciliation_schedule", "evaluation_schedule"]
+    if definitions.LAKEHOUSE_INSTALLED:
+        names += [
+            "lakehouse_export_schedule",
+            "lakehouse_maintenance_schedule",
+            "lakehouse_validation_schedule",
+        ]
+    for name in names:
         schedule = defs.resolve_schedule_def(name)
         assert schedule.default_status == dg.DefaultScheduleStatus.STOPPED
     assert set(definitions.ASSET_STAGES.values()) == set(STAGES)
+
+
+def test_an_evaluation_exports_its_corpus_in_the_same_job() -> None:
+    pytest.importorskip("pyiceberg", reason="needs the lakehouse extra")
+    job = definitions.defs.resolve_job_def("retrieval_evaluation_job")
+    graph = definitions.defs.resolve_asset_graph()
+    assert {node.name for node in job.nodes} == {"retrieval_evaluation", "lakehouse_export"}
+    assert graph.get(dg.AssetKey("lakehouse_export")).parent_keys == {
+        dg.AssetKey("retrieval_evaluation")
+    }
+
+
+def test_definitions_load_without_the_lakehouse_extra() -> None:
+    """In a fresh process, because the definitions decide while they are imported."""
+
+    code = (
+        "import sys\n"
+        "sys.modules.update(pyiceberg=None, pyarrow=None, duckdb=None, dbt=None)\n"
+        "import importlib.util as u\n"
+        "find = u.find_spec\n"
+        "u.find_spec = lambda name, *a: None if name == 'pyiceberg' else find(name, *a)\n"
+        "from ragforge.orchestration.definitions import defs\n"
+        "names = {job.name for job in defs.resolve_all_job_defs()}\n"
+        "assert not any('lakehouse' in name for name in names), names\n"
+        "assert [n.name for n in defs.resolve_job_def('retrieval_evaluation_job').nodes] == "
+        "['retrieval_evaluation']\n"
+    )
+    done = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True)
+    assert done.returncode == 0, done.stderr[-2000:]
 
 
 def test_retry_policy_comes_from_settings() -> None:

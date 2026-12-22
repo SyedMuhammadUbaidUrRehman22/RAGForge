@@ -1,0 +1,160 @@
+version: 2
+
+models:
+  - name: corpus_documents
+    description: One row per active document with its current version and what indexes cover it.
+    columns:
+      - name: document_id
+        description: Stable document ID
+        data_tests: [not_null, unique]
+      - name: source
+        description: Source system
+      - name: source_uri
+        description: Canonical URI in the source
+      - name: version_id
+        description: Current content version
+      - name: title
+        description: Title in the newest Silver artifact of the version; null before normalization
+      - name: language
+        description: Detected language in that artifact
+      - name: characters
+        description: Unicode code points of that artifact's text
+      - name: words
+        description: Words of that text; null before normalization or until a backfill derives it
+      - name: chunk_sets
+        description: Chunk sets of the current version
+      - name: has_lexical_index
+        description: Whether any of those sets has lexical postings
+      - name: has_embeddings
+        description: Whether any of those sets has vectors
+
+  - name: chunking_profile
+    description: >-
+      Shape of the chunks of each chunking configuration, over every chunk set the lakehouse
+      holds, including those of superseded versions.
+    columns:
+      - name: chunking_fingerprint
+        description: Chunking configuration
+        data_tests: [not_null, unique]
+      - name: chunk_sets
+        description: Chunk sets
+      - name: chunks
+        description: Chunks
+      - name: tokens
+        description: Tokens of all chunks, counting overlapped tokens each time
+      - name: min_tokens
+        description: Tokens of the smallest chunk
+      - name: median_tokens
+        description: Median tokens per chunk
+      - name: max_tokens
+        description: Tokens of the largest chunk
+      - name: overlap_share
+        description: >-
+          Share of the chunks' characters that an earlier chunk of the same set already holds
+
+  - name: embedding_coverage
+    description: >-
+      How much of the current corpus (chunk sets of the current version of active documents)
+      each embedding model covers.
+    columns:
+      - name: model_id
+        description: Immutable model configuration
+        data_tests: [not_null, unique]
+      - name: model
+        description: Model name@version; null when no exported embedding names it
+      - name: covered_chunk_sets
+        description: Current chunk sets with vectors of the model
+      - name: chunk_sets
+        description: Current chunk sets
+      - name: covered_chunks
+        description: Chunks of the covered sets
+      - name: chunks
+        description: Chunks of the current sets
+      - name: covered_share
+        description: covered_chunks divided by chunks; null for an empty corpus
+
+  - name: stage_daily
+    description: >-
+      Pipeline runs per UTC day and stage. A run and its attempts count on the day the run
+      started. Lakehouse stages are not exported, so they do not appear.
+    data_tests:
+      - unique_key:
+          name: unique_stage_daily_key
+          arguments:
+            columns: [day, stage]
+    columns:
+      - name: day
+        description: UTC day on which the runs started
+        data_tests: [not_null]
+      - name: stage
+        description: Pipeline stage
+        data_tests: [not_null]
+      - name: runs
+        description: Runs
+      - name: failed_runs
+        description: Runs that ended failed
+      - name: attempts
+        description: Attempts of those runs
+      - name: failed_attempts
+        description: Attempts that failed, including ones a retry made good
+      - name: retried_runs
+        description: Runs with more than one attempt
+      - name: failure_rate
+        description: failed_runs divided by runs
+      - name: median_duration_seconds
+        description: Median attempt duration
+      - name: p95_duration_seconds
+        description: 95th percentile of attempt duration, interpolated
+      - name: bytes
+        description: Bytes the attempts handled
+
+  - name: retrieval_quality
+    description: >-
+      One row per recorded evaluation run with metrics averaged over its questions, and their
+      change against the previous run with the same dataset digest, configuration, and k.
+    columns:
+      - name: evaluation_run_id
+        description: Evaluation run
+        data_tests: [not_null, unique]
+      - name: dataset
+        description: Dataset file name
+      - name: dataset_sha256
+        description: Digest of the dataset
+      - name: configuration_fingerprint
+        description: Retrieval configuration
+      - name: method
+        description: bm25, vector, or hybrid
+      - name: reranker
+        description: Reranker name@version
+      - name: model
+        description: Embedding model name@version
+      - name: configuration
+        description: Retrieval configuration as canonical JSON
+      - name: corpus_sha256
+        description: Digest of the evaluated corpus
+      - name: k
+        description: Rank cut-off of the metrics
+      - name: query_count
+        description: Questions scored
+      - name: unanswerable
+        description: Questions without a relevant chunk, not scored
+      - name: evaluated_at
+        description: When the evaluation was recorded
+      - name: recall
+        description: Mean Recall@k
+      - name: precision
+        description: Mean Precision@k
+      - name: mrr
+        description: Mean reciprocal rank
+      - name: ndcg
+        description: Mean nDCG@k
+      - name: document_recall
+        description: Mean Recall@k over documents
+      - name: document_mrr
+        description: Mean reciprocal rank over documents
+      - name: previous_evaluation_run_id
+        description: The comparable run before this one; null for the first
+      - name: ndcg_change
+        description: ndcg minus that run's ndcg
+      - name: recall_change
+        description: recall minus that run's recall

@@ -366,3 +366,40 @@ def test_retrieval_migration_downgrades_reapplies_and_keeps_recorded_runs(
         config = Config("alembic.ini")
         config.attributes["connection"] = connection
         command.downgrade(config, "0005")
+
+
+@pytest.mark.integration
+def test_lakehouse_migration_downgrades_reapplies_and_keeps_recorded_commits(
+    database: Engine,
+) -> None:
+    tables = {
+        "iceberg_tables",
+        "iceberg_namespace_properties",
+        "lakehouse_commits",
+        "lakehouse_commit_tables",
+        "lakehouse_exports",
+        "lakehouse_evaluation_pins",
+    }
+    with database.begin() as connection:
+        config = Config("alembic.ini")
+        config.attributes["connection"] = connection
+        command.downgrade(config, "0009")
+        assert not tables & set(inspect(connection).get_table_names())
+        command.upgrade(config, "head")
+        assert tables <= set(inspect(connection).get_table_names())
+
+    run = uuid4()
+    with database.begin() as connection:
+        _insert(connection, "pipeline_runs", run_id=run, correlation_id=run, status="succeeded")
+        connection.execute(
+            text(
+                "INSERT INTO lakehouse_commits (run_id, operation, complete, source_time) "
+                "VALUES (:run, 'sync', true, now())"
+            ),
+            {"run": run},
+        )
+    # Without its commits, nothing could tell which Iceberg snapshots count.
+    with pytest.raises(DBAPIError, match="refuses to discard"), database.begin() as connection:
+        config = Config("alembic.ini")
+        config.attributes["connection"] = connection
+        command.downgrade(config, "0009")

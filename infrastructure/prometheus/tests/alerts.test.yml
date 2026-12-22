@@ -478,6 +478,257 @@ tests:
               description: "3 events of embedding await replay or discard."
               runbook_url: https://github.com/SyedMuhammadUbaidUrRehman22/RAGForge/blob/main/docs/runbooks/event-delivery.md
 
+  # RagforgeLakehouseSyncStale: forced error (the last commit and the last sync are at minute 0)
+  - interval: 1m
+    input_series:
+      - series: 'ragforge_lakehouse_pending_records{table="chunks"}'
+        values: '0x400'
+      - series: 'ragforge_lakehouse_pending_records{table="pipeline_facts"}'
+        values: '3x400'
+      - series: 'ragforge_lakehouse_source_timestamp_seconds'
+        values: '0x400'
+      - series: 'ragforge_pipeline_last_success_timestamp_seconds{stage="lakehouse_sync"}'
+        values: '0x400'
+    alert_rule_test:
+      - eval_time: 5h50m
+        alertname: RagforgeLakehouseSyncStale
+        exp_alerts: []
+      - eval_time: 6h10m
+        alertname: RagforgeLakehouseSyncStale
+        exp_alerts: []
+      - eval_time: 6h20m
+        alertname: RagforgeLakehouseSyncStale
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+            exp_annotations:
+              summary: "The lakehouse is behind PostgreSQL"
+              description: "Records are waiting for export, and the latest lakehouse commit read PostgreSQL 6h 20m 0s ago."
+              runbook_url: https://github.com/SyedMuhammadUbaidUrRehman22/RAGForge/blob/main/docs/runbooks/lakehouse.md
+
+  # RagforgeLakehouseSyncStale: forced error (commits exist and no sync has ever succeeded)
+  - interval: 1m
+    input_series:
+      - series: 'ragforge_lakehouse_pending_records{table="chunks"}'
+        values: '2x400'
+      - series: 'ragforge_lakehouse_pending_records{table="pipeline_facts"}'
+        values: '0x400'
+      - series: 'ragforge_lakehouse_source_timestamp_seconds'
+        values: '0x400'
+    alert_rule_test:
+      - eval_time: 6h20m
+        alertname: RagforgeLakehouseSyncStale
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+            exp_annotations:
+              summary: "The lakehouse is behind PostgreSQL"
+              description: "Records are waiting for export, and the latest lakehouse commit read PostgreSQL 6h 20m 0s ago."
+              runbook_url: https://github.com/SyedMuhammadUbaidUrRehman22/RAGForge/blob/main/docs/runbooks/lakehouse.md
+
+  # RagforgeLakehouseSyncStale: a deployment that never used the lakehouse has records and no commit
+  - interval: 1m
+    input_series:
+      - series: 'ragforge_lakehouse_pending_records{table="chunks"}'
+        values: '40x400'
+      - series: 'ragforge_lakehouse_pending_records{table="pipeline_facts"}'
+        values: '900x400'
+    alert_rule_test:
+      - eval_time: 6h30m
+        alertname: RagforgeLakehouseSyncStale
+        exp_alerts: []
+
+  # RagforgeLakehouseSyncStale: an old commit with nothing to export
+  - interval: 1m
+    input_series:
+      - series: 'ragforge_lakehouse_pending_records{table="chunks"}'
+        values: '0x400'
+      - series: 'ragforge_lakehouse_pending_records{table="pipeline_facts"}'
+        values: '0x400'
+      - series: 'ragforge_lakehouse_source_timestamp_seconds'
+        values: '0x400'
+      - series: 'ragforge_pipeline_last_success_timestamp_seconds{stage="lakehouse_sync"}'
+        values: '0x400'
+    alert_rule_test:
+      - eval_time: 6h30m
+        alertname: RagforgeLakehouseSyncStale
+        exp_alerts: []
+
+  # RagforgeLakehouseSyncStale: healthy (an hourly sync commits, so the source time stays recent)
+  - interval: 1m
+    input_series:
+      - series: 'ragforge_lakehouse_pending_records{table="chunks"}'
+        values: '5x400'
+      - series: 'ragforge_lakehouse_pending_records{table="pipeline_facts"}'
+        values: '7x400'
+      - series: 'ragforge_lakehouse_source_timestamp_seconds'
+        values: '0x59 3600x59 7200x59 10800x59 14400x59 18000x59 21600x59'
+    alert_rule_test:
+      - eval_time: 6h30m
+        alertname: RagforgeLakehouseSyncStale
+        exp_alerts: []
+
+  # RagforgeLakehouseSyncStale: healthy (syncs find nothing for hours, then a record arrives)
+  - interval: 1m
+    input_series:
+      - series: 'ragforge_lakehouse_pending_records{table="chunks"}'
+        values: '0x389 1x20'
+      - series: 'ragforge_lakehouse_pending_records{table="pipeline_facts"}'
+        values: '0x389 4x20'
+      - series: 'ragforge_lakehouse_source_timestamp_seconds'
+        values: '0x410'
+      - series: 'ragforge_pipeline_last_success_timestamp_seconds{stage="lakehouse_sync"}'
+        values: '0x59 3600x59 7200x59 10800x59 14400x59 18000x59 21600x59'
+    alert_rule_test:
+      - eval_time: 6h49m
+        alertname: RagforgeLakehouseSyncStale
+        exp_alerts: []
+
+  # RagforgeLakehouseRunFailed: one failed validation run; the generic failure ratio stays quiet
+  - interval: 1m
+    input_series:
+      - series: 'ragforge_pipeline_runs_finished_total{stage="lakehouse_validation",status="failed"}'
+        values: '0x5 1x60'
+      - series: 'ragforge_pipeline_runs_finished_total{stage="lakehouse_validation",status="succeeded"}'
+        values: '1x66'
+      - series: 'ragforge_pipeline_open_failures{stage="lakehouse_validation"}'
+        values: '0x5 1x60'
+    alert_rule_test:
+      - eval_time: 5m
+        alertname: RagforgeLakehouseRunFailed
+        exp_alerts: []
+      - eval_time: 15m
+        alertname: RagforgeLakehouseRunFailed
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              stage: lakehouse_validation
+            exp_annotations:
+              summary: "The last lakehouse_validation run failed"
+              description: "The latest lakehouse_validation run failed, and no run of it has succeeded since."
+              runbook_url: https://github.com/SyedMuhammadUbaidUrRehman22/RAGForge/blob/main/docs/runbooks/lakehouse.md
+      - eval_time: 15m
+        alertname: RagforgePipelineStageFailureRatio
+        exp_alerts: []
+      - eval_time: 30m
+        alertname: RagforgePipelineStageFailureRatio
+        exp_alerts: []
+      - eval_time: 45m
+        alertname: RagforgePipelineStageFailureRatio
+        exp_alerts: []
+
+  # RagforgeLakehouseRunFailed: a failed maintenance run, resolved by the next one
+  - interval: 1m
+    input_series:
+      - series: 'ragforge_pipeline_open_failures{stage="lakehouse_maintenance"}'
+        values: '1x20 0x20'
+    alert_rule_test:
+      - eval_time: 10m
+        alertname: RagforgeLakehouseRunFailed
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              stage: lakehouse_maintenance
+            exp_annotations:
+              summary: "The last lakehouse_maintenance run failed"
+              description: "The latest lakehouse_maintenance run failed, and no run of it has succeeded since."
+              runbook_url: https://github.com/SyedMuhammadUbaidUrRehman22/RAGForge/blob/main/docs/runbooks/lakehouse.md
+      - eval_time: 25m
+        alertname: RagforgeLakehouseRunFailed
+        exp_alerts: []
+
+  # RagforgeLakehouseRunFailed: a sync that has failed for 6 hours, although its commits stay recent
+  - interval: 1m
+    input_series:
+      - series: 'ragforge_pipeline_open_failures{stage="lakehouse_sync"}'
+        values: '1x400'
+      - series: 'ragforge_pipeline_last_success_timestamp_seconds{stage="lakehouse_sync"}'
+        values: '0x400'
+    alert_rule_test:
+      - eval_time: 5h50m
+        alertname: RagforgeLakehouseRunFailed
+        exp_alerts: []
+      - eval_time: 6h10m
+        alertname: RagforgeLakehouseRunFailed
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              stage: lakehouse_sync
+            exp_annotations:
+              summary: "The last lakehouse_sync run failed"
+              description: "The latest lakehouse_sync run failed, and no run of it has succeeded since."
+              runbook_url: https://github.com/SyedMuhammadUbaidUrRehman22/RAGForge/blob/main/docs/runbooks/lakehouse.md
+
+  # RagforgeLakehouseRunFailed: healthy; one failed sync after a recent success
+  - interval: 1m
+    input_series:
+      - series: 'ragforge_pipeline_open_failures{stage="lakehouse_validation"}'
+        values: '0x30'
+      - series: 'ragforge_pipeline_open_failures{stage="lakehouse_maintenance"}'
+        values: '0x30'
+      - series: 'ragforge_pipeline_open_failures{stage="lakehouse_sync"}'
+        values: '1x30'
+      - series: 'ragforge_pipeline_open_failures{stage="embedding"}'
+        values: '1x30'
+      - series: 'ragforge_pipeline_last_success_timestamp_seconds{stage="lakehouse_sync"}'
+        values: '0x30'
+    alert_rule_test:
+      - eval_time: 20m
+        alertname: RagforgeLakehouseRunFailed
+        exp_alerts: []
+
+  # RagforgeLakehouseCorpusNotReproducible: forced error (a pin diverges at minute 10); it resolves after a day
+  - interval: 1m
+    input_series:
+      - series: 'ragforge_lakehouse_evaluation_pins{status="diverged"}'
+        values: '0x9 1x1500'
+    alert_rule_test:
+      - eval_time: 9m
+        alertname: RagforgeLakehouseCorpusNotReproducible
+        exp_alerts: []
+      - eval_time: 20m
+        alertname: RagforgeLakehouseCorpusNotReproducible
+        exp_alerts:
+          - exp_labels:
+              severity: info
+              status: diverged
+            exp_annotations:
+              summary: "A recorded evaluation cannot be reproduced"
+              description: "New diverged evaluation pins in the last day: 1. No lakehouse snapshot holds the corpus they measured."
+              runbook_url: https://github.com/SyedMuhammadUbaidUrRehman22/RAGForge/blob/main/docs/runbooks/lakehouse.md
+      - eval_time: 24h30m
+        alertname: RagforgeLakehouseCorpusNotReproducible
+        exp_alerts: []
+
+  # RagforgeLakehouseCorpusNotReproducible: only the new divergence is counted, not the old ones
+  - interval: 1m
+    input_series:
+      - series: 'ragforge_lakehouse_evaluation_pins{status="diverged"}'
+        values: '2x9 3x30'
+    alert_rule_test:
+      - eval_time: 30m
+        alertname: RagforgeLakehouseCorpusNotReproducible
+        exp_alerts:
+          - exp_labels:
+              severity: info
+              status: diverged
+            exp_annotations:
+              summary: "A recorded evaluation cannot be reproduced"
+              description: "New diverged evaluation pins in the last day: 1. No lakehouse snapshot holds the corpus they measured."
+              runbook_url: https://github.com/SyedMuhammadUbaidUrRehman22/RAGForge/blob/main/docs/runbooks/lakehouse.md
+
+  # RagforgeLakehouseCorpusNotReproducible: healthy (old divergences, and new pins that hold)
+  - interval: 1m
+    input_series:
+      - series: 'ragforge_lakehouse_evaluation_pins{status="diverged"}'
+        values: '2x60'
+      - series: 'ragforge_lakehouse_evaluation_pins{status="pinned"}'
+        values: '0+1x60'
+    alert_rule_test:
+      - eval_time: 45m
+        alertname: RagforgeLakehouseCorpusNotReproducible
+        exp_alerts: []
+
   # Recording rules the dashboards and alerts share.
   - interval: 1m
     input_series:

@@ -1,0 +1,583 @@
+# The unit tests keep these sources in step with ragforge/lakehouse/tables.py.
+# Checks that compare with another history table are skipped for an incomplete commit,
+# which can name a record before the table that holds it has caught up.
+version: 2
+sources:
+  - name: raw
+    description: The lakehouse tables as of one commit, loaded by `ragforge lakehouse validate`.
+    tables:
+      - name: documents
+        description: Every document with its lifecycle state and current version.
+        columns:
+          - name: document_id
+            description: Stable document ID
+            data_tests:
+              - not_null
+              - unique
+          - name: source
+            description: Source system
+            data_tests:
+              - not_null
+          - name: source_uri
+            description: Canonical URI in the source
+            data_tests:
+              - not_null
+          - name: lifecycle_state
+            description: active or deleted
+            data_tests:
+              - not_null
+              - accepted_values:
+                  arguments:
+                    values:
+                      - active
+                      - deleted
+          - name: current_version_id
+            description: Current content version
+          - name: content_sha256
+            description: Digest of the current version
+          - name: mime_type
+            description: MIME type of the current version
+          - name: size_bytes
+            description: Original size of the current version
+          - name: created_at
+            description: When the document was first ingested
+            data_tests:
+              - not_null
+          - name: updated_at
+            description: When its version or state last changed
+            data_tests:
+              - not_null
+      - name: corpus_sets
+        description: Every chunk set with the indexes that cover it now. Index entries disappear when
+          garbage collection removes them from PostgreSQL.
+        columns:
+          - name: chunk_set_id
+            description: Chunks of one Silver artifact, one configuration
+            data_tests:
+              - not_null
+              - unique
+          - name: normalization_id
+            description: Silver artifact that was chunked
+            data_tests:
+              - not_null
+              - relationships:
+                  name: chunk_sets_have_their_silver_artifact
+                  arguments:
+                    to: source('raw', 'normalized_documents')
+                    field: normalization_id
+                  config:
+                    where: (select complete from raw.lakehouse_commit)
+          - name: document_id
+            description: Document
+            data_tests:
+              - not_null
+              - relationships:
+                  name: chunk_sets_belong_to_a_document
+                  arguments:
+                    to: source('raw', 'documents')
+                    field: document_id
+          - name: version_id
+            description: Content version
+            data_tests:
+              - not_null
+          - name: chunking_fingerprint
+            description: Chunking configuration
+            data_tests:
+              - not_null
+          - name: normalized_at
+            description: When the Silver artifact was created
+            data_tests:
+              - not_null
+          - name: chunk_count
+            description: Chunks in the set
+            data_tests:
+              - not_null
+          - name: token_count
+            description: Tokens in the set
+            data_tests:
+              - not_null
+          - name: chunks_sha256
+            description: Digest of the set's chunks
+            data_tests:
+              - not_null
+          - name: created_at
+            description: When the set was created
+            data_tests:
+              - not_null
+          - name: lexical_analyzers
+            description: Analyzers with postings, sorted
+            data_tests:
+              - not_null
+          - name: embedding_model_ids
+            description: Models with vectors, sorted
+            data_tests:
+              - not_null
+      - name: normalized_documents
+        description: Silver artifacts with their full text.
+        columns:
+          - name: normalization_id
+            description: Silver artifact
+            data_tests:
+              - not_null
+              - unique
+          - name: document_id
+            description: Document
+            data_tests:
+              - not_null
+          - name: version_id
+            description: Content version
+            data_tests:
+              - not_null
+          - name: run_id
+            description: Normalization run that created it
+            data_tests:
+              - not_null
+          - name: parser_version
+            description: Parser name@version
+            data_tests:
+              - not_null
+          - name: silver_schema_version
+            description: Schema version of the Silver artifact
+            data_tests:
+              - not_null
+          - name: fingerprint
+            description: Normalization configuration
+            data_tests:
+              - not_null
+          - name: title
+            description: Title
+            data_tests:
+              - not_null
+          - name: language
+            description: Detected language
+          - name: metadata
+            description: Source metadata as canonical JSON
+            data_tests:
+              - not_null
+          - name: text
+            description: Normalized text
+            data_tests:
+              - not_null
+          - name: char_count
+            description: Unicode code points in the text
+            data_tests:
+              - not_null
+          - name: text_sha256
+            description: Digest of the text
+            data_tests:
+              - not_null
+          - name: artifact_uri
+            description: Authoritative artifact in the Silver bucket
+            data_tests:
+              - not_null
+          - name: artifact_sha256
+            description: Digest of that artifact
+            data_tests:
+              - not_null
+          - name: artifact_bytes
+            description: Size of that artifact
+            data_tests:
+              - not_null
+          - name: created_at
+            description: When the artifact was created
+            data_tests:
+              - not_null
+          - name: commit_id
+            description: Lakehouse commit that first exported the row
+            data_tests:
+              - not_null
+          - name: record_version
+            description: Schema version of this table that the row was written with
+            data_tests:
+              - not_null
+          - name: word_count
+            description: Whitespace-separated words
+      - name: chunks
+        description: Every chunk with its text and position in the Silver text.
+        columns:
+          - name: chunk_id
+            description: Chunk
+            data_tests:
+              - not_null
+              - unique
+          - name: chunk_set_id
+            description: Set it belongs to
+            data_tests:
+              - not_null
+              - relationships:
+                  name: chunks_belong_to_a_chunk_set
+                  arguments:
+                    to: source('raw', 'corpus_sets')
+                    field: chunk_set_id
+          - name: normalization_id
+            description: Silver artifact it was cut from
+            data_tests:
+              - not_null
+              - relationships:
+                  name: chunks_have_their_silver_artifact
+                  arguments:
+                    to: source('raw', 'normalized_documents')
+                    field: normalization_id
+                  config:
+                    where: (select complete from raw.lakehouse_commit)
+          - name: document_id
+            description: Document
+            data_tests:
+              - not_null
+          - name: version_id
+            description: Content version
+            data_tests:
+              - not_null
+          - name: chunking_fingerprint
+            description: Chunking configuration
+            data_tests:
+              - not_null
+          - name: chunk_index
+            description: Position in the set, from 0
+            data_tests:
+              - not_null
+          - name: text
+            description: Exact slice of the Silver text
+            data_tests:
+              - not_null
+          - name: text_sha256
+            description: Digest of the text
+            data_tests:
+              - not_null
+          - name: token_count
+            description: Tokens
+            data_tests:
+              - not_null
+          - name: start_offset
+            description: First code point in the Silver text
+            data_tests:
+              - not_null
+          - name: end_offset
+            description: Code point after the last
+            data_tests:
+              - not_null
+          - name: created_at
+            description: When the chunk set was created
+            data_tests:
+              - not_null
+          - name: commit_id
+            description: Lakehouse commit that first exported the row
+            data_tests:
+              - not_null
+          - name: record_version
+            description: Schema version of this table that the row was written with
+            data_tests:
+              - not_null
+      - name: embeddings
+        description: Which vector each chunk got from which model. The vectors themselves stay in PostgreSQL
+          and Qdrant.
+        data_tests:
+          - unique_key:
+              name: unique_embeddings_key
+              arguments:
+                columns:
+                  - embedding_set_id
+                  - chunk_id
+        columns:
+          - name: embedding_set_id
+            description: Vectors of one chunk set, one configuration
+            data_tests:
+              - not_null
+          - name: chunk_set_id
+            description: Embedded chunk set
+            data_tests:
+              - not_null
+              - relationships:
+                  name: embeddings_belong_to_a_chunk_set
+                  arguments:
+                    to: source('raw', 'corpus_sets')
+                    field: chunk_set_id
+          - name: chunk_id
+            description: Embedded chunk
+            data_tests:
+              - not_null
+              - relationships:
+                  name: embeddings_have_their_chunk
+                  arguments:
+                    to: source('raw', 'chunks')
+                    field: chunk_id
+                  config:
+                    where: (select complete from raw.lakehouse_commit)
+          - name: document_id
+            description: Document
+            data_tests:
+              - not_null
+          - name: version_id
+            description: Content version
+            data_tests:
+              - not_null
+          - name: chunk_index
+            description: Position in the chunk set
+            data_tests:
+              - not_null
+          - name: text_sha256
+            description: Digest of the embedded text
+            data_tests:
+              - not_null
+          - name: model_id
+            description: Immutable model configuration
+            data_tests:
+              - not_null
+          - name: model
+            description: Model name@version
+            data_tests:
+              - not_null
+          - name: dimension
+            description: Vector dimension
+            data_tests:
+              - not_null
+          - name: embedding_fingerprint
+            description: Embedding configuration
+            data_tests:
+              - not_null
+          - name: vector_sha256
+            description: Digest of the float32 vector
+            data_tests:
+              - not_null
+          - name: vector_norm
+            description: Euclidean norm of the vector
+            data_tests:
+              - not_null
+          - name: run_id
+            description: Embedding run that created the set
+            data_tests:
+              - not_null
+          - name: created_at
+            description: When the embedding set was created
+            data_tests:
+              - not_null
+          - name: commit_id
+            description: Lakehouse commit that first exported the row
+            data_tests:
+              - not_null
+          - name: record_version
+            description: Schema version of this table that the row was written with
+            data_tests:
+              - not_null
+      - name: pipeline_facts
+        description: One row per attempt of every finished pipeline run. A run that ended before its
+          first attempt has one row without attempt columns.
+        data_tests:
+          - unique_key:
+              name: unique_pipeline_facts_key
+              arguments:
+                columns:
+                  - run_id
+                  - attempt_number
+        columns:
+          - name: run_id
+            description: Run
+            data_tests:
+              - not_null
+          - name: correlation_id
+            description: Request, command, or job that caused the run
+            data_tests:
+              - not_null
+          - name: stage
+            description: Pipeline stage, or unknown
+            data_tests:
+              - not_null
+          - name: document_id
+            description: Document, when the run had one
+          - name: input_type
+            description: Kind of input
+          - name: input_id
+            description: Input
+          - name: run_status
+            description: succeeded or failed
+            data_tests:
+              - not_null
+              - accepted_values:
+                  arguments:
+                    values:
+                      - succeeded
+                      - failed
+          - name: run_started_at
+            description: When the run started
+            data_tests:
+              - not_null
+          - name: run_finished_at
+            description: When the run finished
+          - name: attempt_count
+            description: Attempts of the run
+            data_tests:
+              - not_null
+          - name: attempt_id
+            description: Attempt
+          - name: attempt_number
+            description: Attempt number, from 1; 0 without an attempt
+            data_tests:
+              - not_null
+          - name: attempt_status
+            description: succeeded or failed
+            data_tests:
+              - accepted_values:
+                  arguments:
+                    values:
+                      - succeeded
+                      - failed
+          - name: outcome
+            description: created, unchanged, quarantined, failed
+            data_tests:
+              - accepted_values:
+                  arguments:
+                    values:
+                      - created
+                      - unchanged
+                      - quarantined
+                      - failed
+          - name: duration_seconds
+            description: Attempt duration
+          - name: byte_count
+            description: Bytes the attempt handled
+          - name: error_type
+            description: Exception type of a failed attempt
+          - name: started_at
+            description: When the attempt (or attempt-less run) started
+            data_tests:
+              - not_null
+          - name: commit_id
+            description: Lakehouse commit that first exported the row
+            data_tests:
+              - not_null
+          - name: record_version
+            description: Schema version of this table that the row was written with
+            data_tests:
+              - not_null
+      - name: evaluation_results
+        description: One row per question of every recorded retrieval evaluation.
+        data_tests:
+          - unique_key:
+              name: unique_evaluation_results_key
+              arguments:
+                columns:
+                  - evaluation_run_id
+                  - example_id
+        columns:
+          - name: evaluation_run_id
+            description: Evaluation run
+            data_tests:
+              - not_null
+          - name: dataset
+            description: Dataset file name
+            data_tests:
+              - not_null
+          - name: dataset_sha256
+            description: Digest of the dataset
+            data_tests:
+              - not_null
+          - name: configuration_fingerprint
+            description: Retrieval configuration
+            data_tests:
+              - not_null
+          - name: method
+            description: bm25, vector, or hybrid
+            data_tests:
+              - not_null
+              - accepted_values:
+                  arguments:
+                    values:
+                      - bm25
+                      - vector
+                      - hybrid
+          - name: reranker
+            description: Reranker name@version
+          - name: model
+            description: Embedding model name@version
+          - name: configuration
+            description: Retrieval configuration as canonical JSON
+            data_tests:
+              - not_null
+          - name: corpus_sha256
+            description: Digest of the evaluated corpus
+            data_tests:
+              - not_null
+          - name: k
+            description: Rank cut-off of the metrics
+            data_tests:
+              - not_null
+          - name: query_count
+            description: Questions scored
+            data_tests:
+              - not_null
+          - name: unanswerable
+            description: Questions without a relevant chunk, not scored
+            data_tests:
+              - not_null
+          - name: example_id
+            description: Question
+            data_tests:
+              - not_null
+          - name: relevant_chunks
+            description: Relevant chunks in the corpus
+            data_tests:
+              - not_null
+          - name: relevant_ranks
+            description: Ranks at which one was returned
+            data_tests:
+              - not_null
+          - name: recall
+            description: Recall@k
+            data_tests:
+              - not_null
+          - name: precision
+            description: Precision@k
+            data_tests:
+              - not_null
+          - name: mrr
+            description: Reciprocal rank
+            data_tests:
+              - not_null
+          - name: ndcg
+            description: nDCG@k
+            data_tests:
+              - not_null
+          - name: document_recall
+            description: Recall@k over documents
+            data_tests:
+              - not_null
+          - name: document_mrr
+            description: Reciprocal rank over documents
+            data_tests:
+              - not_null
+          - name: evaluated_at
+            description: When the evaluation was recorded
+            data_tests:
+              - not_null
+          - name: commit_id
+            description: Lakehouse commit that first exported the row
+            data_tests:
+              - not_null
+          - name: record_version
+            description: Schema version of this table that the row was written with
+            data_tests:
+              - not_null
+      - name: lakehouse_commit
+        description: The one commit whose table snapshots this file holds.
+        columns:
+          - name: commit_id
+            description: Lakehouse commit that was loaded
+            data_tests:
+              - not_null
+              - unique
+          - name: operation
+            description: 'What made the commit: sync, evolve, backfill, or compact'
+            data_tests:
+              - not_null
+          - name: complete
+            description: Whether the commit had exported everything PostgreSQL held
+            data_tests:
+              - not_null
+          - name: source_time
+            description: When PostgreSQL was read
+            data_tests:
+              - not_null
+          - name: created_at
+            description: When the commit was recorded
+            data_tests:
+              - not_null

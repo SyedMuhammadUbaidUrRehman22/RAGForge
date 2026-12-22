@@ -11,6 +11,7 @@ at one of these files.
 | [stalled-work.md](stalled-work.md) | `RagforgePipelineRunsStalled`, `RagforgePipelineBacklogNotDraining` | Why is work not finishing, or not starting? |
 | [quarantine-spike.md](quarantine-spike.md) | `RagforgeQuarantineSpike` | Why are documents suddenly being rejected? |
 | [event-delivery.md](event-delivery.md) | `RagforgeOutboxNotDraining`, `RagforgeDeadLettersOpen` | Why are events not published, or given up on? |
+| [lakehouse.md](lakehouse.md) | `RagforgeLakehouseSyncStale`, `RagforgeLakehouseRunFailed`, `RagforgeLakehouseCorpusNotReproducible` | Why is the lakehouse behind or failing, and how is it repaired? |
 
 ## Where to look
 

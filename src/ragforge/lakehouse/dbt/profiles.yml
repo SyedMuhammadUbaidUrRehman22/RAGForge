@@ -1,0 +1,10 @@
+ragforge_lakehouse:
+  target: validation
+  outputs:
+    validation:
+      type: duckdb
+      path: "{{ var('duckdb_path') }}"
+      threads: 1
+      keep_open: false
+      config_options:
+        autoinstall_known_extensions: false

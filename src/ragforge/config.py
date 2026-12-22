@@ -142,6 +142,39 @@ class Settings(BaseSettings):
         description="Keep published outbox rows and finished deliveries this long; keep it "
         "above the topics' retention",
     )
+    lakehouse_bucket: str = Field(
+        default="ragforge-lakehouse", description="Object-storage bucket of the Iceberg tables"
+    )
+    lakehouse_max_attempts: int = Field(default=3, ge=1, le=10)
+    lakehouse_batch_entities: int = Field(
+        default=500,
+        ge=1,
+        le=100_000,
+        description="Records (chunk sets, runs, ...) of each table exported per lakehouse commit",
+    )
+    lakehouse_lock_timeout_seconds: int = Field(
+        default=60, ge=1, le=3600, description="Wait this long for another lakehouse writer"
+    )
+    lakehouse_target_file_bytes: int = Field(
+        default=128 * 1024 * 1024, ge=1024, description="Target size of an Iceberg data file"
+    )
+    lakehouse_compaction_min_files: int = Field(
+        default=8, ge=2, description="Compact a partition with at least this many small files"
+    )
+    lakehouse_retention_seconds: int = Field(
+        default=30 * 86400,
+        ge=0,
+        description="Time travel reaches commits at least this far back; pinned ones are kept",
+    )
+    lakehouse_orphan_grace_seconds: int = Field(
+        default=86400,
+        ge=0,
+        description="Never delete an unreferenced lakehouse file younger than this",
+    )
+    lakehouse_duckdb_path: Path = Field(
+        default=Path("data/ragforge-analytics.duckdb"),
+        description="DuckDB file that validation loads a commit into and dbt builds in",
+    )
     log_level: Literal["DEBUG", "INFO", "WARNING", "ERROR", "CRITICAL"] = "INFO"
     service_name: str = Field(
         default="ragforge",

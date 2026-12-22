@@ -21,9 +21,10 @@ See [RAGForge_Blueprint.md](RAGForge_Blueprint.md) for the project blueprint and
 | M6 | Dagster orchestration, resumable backfills, run history, and reconciliation | Done |
 | M7 | Traces, metrics, dashboards, alerts, and runbooks | Done |
 | M8 | Event-driven processing: outbox, idempotent consumers, retries, and dead letters | Done |
+| M9 | Iceberg lakehouse: time travel to evaluated corpora, schema evolution, dbt validation, maintenance | Done |
 
-On 2026-12-22, Ruff and strict mypy (68 source files) passed, along with 243 unit
-tests and 112 integration tests run locally against PostgreSQL 17, MinIO, Qdrant
+On 2026-12-22, Ruff and strict mypy (84 source files) passed, along with 325 unit
+tests and 156 integration tests run locally against PostgreSQL 17, MinIO, Qdrant
 1.15.4, and Redpanda v26.2.8. promtool validated the alert rules.
 [DEVELOPMENT_LOG.md](DEVELOPMENT_LOG.md) records what each milestone was verified against.
 
@@ -32,7 +33,8 @@ tests and 112 integration tests run locally against PostgreSQL 17, MinIO, Qdrant
 The repository uses Python 3.12, uv, Docker Compose, PostgreSQL, MinIO, and
 Qdrant. The `documents` extra provides the M2 parsers; the `orchestration` extra
 provides Dagster (M6); the `observability` extra provides OTLP trace export and
-SQL statement spans (M7); the `streaming` extra provides the Kafka client (M8).
+SQL statement spans (M7); the `streaming` extra provides the Kafka client (M8); the
+`lakehouse` extra provides PyIceberg, DuckDB, and dbt (M9).
 
 ## Clean checkout
 
@@ -40,7 +42,7 @@ From PowerShell:
 
 ```powershell
 Copy-Item .env.example .env
-uv sync --extra dev --extra documents --extra orchestration --extra observability --extra streaming --locked
+uv sync --extra dev --extra documents --extra orchestration --extra observability --extra streaming --extra lakehouse --locked
 docker compose up -d --wait
 uv run alembic upgrade head
 uv run ruff format --check src tests migrations
@@ -72,7 +74,7 @@ Install or restore the development dependency group with the project-local uv
 binary:
 
 ```powershell
-.\.tools\uv\uv.exe sync --extra dev --extra documents --extra orchestration --extra observability --extra streaming --locked
+.\.tools\uv\uv.exe sync --extra dev --extra documents --extra orchestration --extra observability --extra streaming --extra lakehouse --locked
 ```
 
 Use `uv.lock` for reproducible development and CI installations. See
@@ -290,3 +292,30 @@ uv run ragforge events replay --consumer embedding
 
 See [docs/events.md](docs/events.md) and
 [ADR-016](docs/adrs/016-transactional-outbox.md).
+
+## M9 lakehouse
+
+Export the pipeline's results to Iceberg tables on MinIO, and query them with DuckDB.
+This is optional too, and nothing in the pipeline reads it:
+
+```powershell
+uv run ragforge lakehouse sync
+uv run ragforge lakehouse query "SELECT stage, count(*) AS runs FROM pipeline_facts GROUP BY 1"
+uv run ragforge lakehouse validate
+```
+
+PostgreSQL stays the control plane: data flows one way, and a commit row in PostgreSQL
+decides which Iceberg snapshots belong together, so an interrupted sync loses and
+duplicates nothing. Each recorded evaluation is pinned to the snapshots whose corpus has the
+digest it measured. Its corpus can then be read again after the documents have changed:
+
+```powershell
+uv run ragforge evaluate-retrieval examples/retrieval/ragforge-docs.jsonl
+uv run ragforge lakehouse sync
+uv run ragforge lakehouse pins
+uv run ragforge lakehouse corpus <evaluation-uuid> --output corpus.jsonl
+```
+
+`evolve` and `backfill` change table schemas without a reset, and `maintain` compacts
+files and expires old snapshots. See [docs/lakehouse.md](docs/lakehouse.md) and
+[ADR-017](docs/adrs/017-one-way-lakehouse.md).

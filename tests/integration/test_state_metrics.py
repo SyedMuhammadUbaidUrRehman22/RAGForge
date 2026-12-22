@@ -1,8 +1,11 @@
 """PostgreSQL-derived state metrics against a real schema, through the Prometheus text format."""
 
+import subprocess
+import sys
 import time
 from io import BytesIO
-from typing import Any
+from pathlib import Path
+from typing import TYPE_CHECKING, Any
 from unittest.mock import patch
 from uuid import uuid4
 
@@ -16,9 +19,11 @@ from urllib3.exceptions import ProtocolError
 from ragforge.embeddings.indexing import IndexingService
 from ragforge.embeddings.service import EmbeddingService
 from ragforge.ingestion.service import IngestionResult, IngestionService, upload_uri
+from ragforge.lakehouse.ledger import SOURCES
 from ragforge.observability.state import (
     BACKLOG_STAGES,
     KNOWN_STAGES,
+    LAKEHOUSE_TABLES,
     STATE_METRICS,
     register_state_metrics,
     unregister_state_metrics,
@@ -28,6 +33,10 @@ from ragforge.orchestration.pipeline import DocumentPipeline, Services, Stage
 from ragforge.processing.chunking.service import ChunkingService
 from ragforge.processing.service import NormalizationService
 from ragforge.retrieval.lexical import LexicalIndexService
+
+if TYPE_CHECKING:
+    from ragforge.domain.contracts import LakehouseCommit
+    from ragforge.lakehouse.store import Lakehouse
 
 pytestmark = pytest.mark.integration
 
@@ -109,6 +118,15 @@ def test_empty_schema_exposes_zeroed_families_without_error(scraper: Scraper) ->
     for layer in ("bronze", "silver", "gold", "vectors"):
         assert value(samples, "ragforge_storage_bytes", layer=layer) == 0
     assert value(samples, "ragforge_stored_records", kind="chunks") == 0
+    assert pending(samples) == {source.table: 0 for source in SOURCES}
+    for state in ("retained", "expired"):
+        assert value(samples, "ragforge_lakehouse_commits", state=state) == 0
+    for table in LAKEHOUSE_TABLES:
+        for measure in ("rows", "files", "bytes"):
+            assert value(samples, f"ragforge_lakehouse_table_{measure}", table=table) == 0
+    for status in ("pinned", "diverged", "released"):
+        assert value(samples, "ragforge_lakehouse_evaluation_pins", status=status) == 0
+    assert not any(name == "ragforge_lakehouse_source_timestamp_seconds" for name, _ in samples)
     unregister_state_metrics(scraper.registry)
 
 
@@ -319,6 +337,161 @@ def test_state_follows_the_pipeline_from_ingestion_to_failures(
     assert value(samples, "ragforge_documents", lifecycle_state="deleted") == 1
     assert value(samples, "ragforge_documents", lifecycle_state="active") == 4
     unregister_state_metrics(scraper.registry)
+
+
+def pending(samples: Samples) -> dict[str, int]:
+    return {
+        source.table: int(value(samples, "ragforge_lakehouse_pending_records", table=source.table))
+        for source in SOURCES
+    }
+
+
+def assert_describes(samples: Samples, commit: "LakehouseCommit") -> None:
+    assert value(samples, "ragforge_lakehouse_source_timestamp_seconds") == pytest.approx(
+        commit.source_time.timestamp(), abs=0.001
+    )
+    for name, table in commit.tables.items():
+        assert (
+            value(samples, "ragforge_lakehouse_table_rows", table=name),
+            value(samples, "ragforge_lakehouse_table_files", table=name),
+            value(samples, "ragforge_lakehouse_table_bytes", table=name),
+        ) == (table.row_count, table.file_count, table.total_bytes), name
+
+
+def record_pins(engine: Engine, commit_id: int, statuses: tuple[str, ...]) -> None:
+    """Pins over synthetic evaluation runs; a diverged pin has no commit."""
+
+    digest = "0" * 64
+    with engine.begin() as connection:
+        connection.execute(
+            text(
+                "INSERT INTO retrieval_configurations (fingerprint, method, configuration) "
+                "VALUES (:digest, 'bm25', '{}')"
+            ),
+            {"digest": digest},
+        )
+        for status in statuses:
+            evaluation = uuid4()
+            connection.execute(
+                text(
+                    "INSERT INTO evaluation_runs (evaluation_run_id, dataset, dataset_sha256, "
+                    "fingerprint, corpus_sha256, k, query_count, metrics, results) "
+                    "VALUES (:id, 'synthetic', :digest, :digest, :digest, 1, 1, '{}', '[]')"
+                ),
+                {"id": evaluation, "digest": digest},
+            )
+            pinned = status != "diverged"
+            connection.execute(
+                text(
+                    "INSERT INTO lakehouse_evaluation_pins (evaluation_run_id, status, "
+                    "commit_id, corpus_sha256, chunking_fingerprint, analyzer, "
+                    "chunk_set_count, chunk_count) VALUES (:id, :status, :commit, :digest, "
+                    ":digest, 'unicode@1', :sets, :chunks)"
+                ),
+                {
+                    "id": evaluation,
+                    "status": status,
+                    "commit": commit_id if pinned else None,
+                    "sets": 1 if pinned else None,
+                    "chunks": 1 if pinned else None,
+                    "digest": digest,
+                },
+            )
+
+
+def test_lakehouse_metrics_follow_commits_and_pins(
+    database: Engine,
+    ingestion: IngestionService,
+    lakehouse: "Lakehouse",
+    scraper: Scraper,
+    tmp_path: Path,
+) -> None:
+    from lakehouse_support import build_document, export_all
+
+    build_document(ingestion, tmp_path / "a.md", "# A\n\nThe first document.")
+    build_document(ingestion, tmp_path / "b.md", "# B\n\nThe second document.")
+    samples = scraper.scrape()
+    assert pending(samples) == {
+        "normalized_documents": 2,
+        "chunks": 2,
+        "embeddings": 0,
+        "pipeline_facts": 8,
+        "evaluation_results": 0,
+    }
+    assert value(samples, "ragforge_lakehouse_commits", state="retained") == 0
+
+    first = export_all(lakehouse)
+    samples = scraper.scrape()
+    assert set(pending(samples).values()) == {0}
+    assert value(samples, "ragforge_lakehouse_commits", state="retained") == 1
+    assert value(samples, "ragforge_lakehouse_table_rows", table="documents") == 2
+    assert value(samples, "ragforge_lakehouse_table_bytes", table="chunks") > 0
+    assert_describes(samples, first)
+
+    # New records are pending; the tables still describe the commit.
+    build_document(ingestion, tmp_path / "c.md", "# C\n\nThe third document.")
+    samples = scraper.scrape()
+    assert pending(samples)["chunks"] == 1
+    assert pending(samples)["pipeline_facts"] == 4
+    assert_describes(samples, first)
+
+    second = export_all(lakehouse)
+    with database.begin() as connection:
+        connection.execute(
+            text("UPDATE lakehouse_commits SET expired_at = now() WHERE commit_id = :id"),
+            {"id": first.commit_id},
+        )
+    record_pins(database, second.commit_id, ("pinned", "diverged", "diverged", "released"))
+    samples = scraper.scrape()
+    assert_describes(samples, second)
+    assert value(samples, "ragforge_lakehouse_table_rows", table="documents") == 3
+    assert value(samples, "ragforge_lakehouse_commits", state="retained") == 1
+    assert value(samples, "ragforge_lakehouse_commits", state="expired") == 1
+    pins = {
+        status: value(samples, "ragforge_lakehouse_evaluation_pins", status=status)
+        for status in ("pinned", "diverged", "released")
+    }
+    assert pins == {"pinned": 1, "diverged": 2, "released": 1}
+    unregister_state_metrics(scraper.registry)
+
+
+WITHOUT_THE_EXTRA = """
+import os
+import sys
+
+for name in ("pyiceberg", "pyarrow", "duckdb"):
+    sys.modules[name] = None
+
+from prometheus_client import generate_latest
+from prometheus_client.registry import CollectorRegistry
+from sqlalchemy import create_engine
+
+from ragforge.config import Settings
+from ragforge.observability.state import register_state_metrics
+
+engine = create_engine(
+    os.environ["RAGFORGE_TEST_DATABASE_URL"],
+    connect_args={"options": f"-csearch_path={sys.argv[1]}"},
+)
+registry = CollectorRegistry()
+register_state_metrics(engine, Settings(_env_file=None), registry)
+print(generate_latest(registry).decode())
+"""
+
+
+def test_state_metrics_need_no_lakehouse_extra(database: Engine) -> None:
+    with database.connect() as connection:
+        schema = str(connection.scalar(text("SELECT current_schema()")))
+    child = subprocess.run(
+        [sys.executable, "-c", WITHOUT_THE_EXTRA, schema],
+        capture_output=True,
+        text=True,
+        timeout=120,
+    )
+    assert child.returncode == 0, child.stderr
+    assert "ragforge_state_scrape_success 1.0" in child.stdout
+    assert 'ragforge_lakehouse_pending_records{table="chunks"} 0.0' in child.stdout
+    assert 'ragforge_backlog_documents{stage="embedding"} 0.0' in child.stdout
 
 
 def test_every_exposed_sample_is_a_documented_metric(

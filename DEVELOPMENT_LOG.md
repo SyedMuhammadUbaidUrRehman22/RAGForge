@@ -815,3 +815,91 @@ Known limitations:
   measured. aiokafka logs plain text, not JSON.
 - The Compose broker is one node without authentication. TLS and SASL are not
   configurable yet.
+
+## 2026-12-22 - M9 lakehouse and analytical scale
+
+Implemented (ADR-017, `docs/lakehouse.md`):
+
+- Seven Iceberg tables on MinIO: `documents`, `corpus_sets`, `normalized_documents`,
+  `chunks`, `embeddings` (metadata, no vectors), `pipeline_facts`, and
+  `evaluation_results`. The catalog is PyIceberg's SQL catalog in PostgreSQL.
+- A commit protocol over several tables. One `lakehouse_commits` row names the snapshot of
+  every table, in the transaction that also records which records were exported. The next
+  writer sets back a snapshot that no commit names.
+- `ragforge lakehouse sync`: incremental, batched, and resumable export, from a read-only
+  PostgreSQL snapshot.
+- Evaluation pins: after a sync, the corpus digest of each new evaluation is recomputed from
+  the lakehouse, and the commit that gives the recorded digest is tagged and kept.
+  `corpus` reproduces and verifies it later, and `query` runs SQL as of a commit, a time, or an
+  evaluation, in DuckDB without external access.
+- `evolve` and `backfill`: additive schema versions, applied as metadata only, then filled
+  partition by partition. `normalized_documents` has a real second version (`word_count`).
+- `maintain`: compaction, snapshot retention, and deletion of unreferenced files.
+- `validate`: a dbt project in the package, with 5 models, 149 data tests, and 3 unit tests,
+  run in-process on a DuckDB file.
+- Dagster: a `lakehouse_export` asset that runs right after the evaluation in its job,
+  validation and maintenance jobs, and three schedules. All need the `lakehouse` extra.
+- Seven state metrics, three alerts (`RagforgeLakehouseSyncStale`,
+  `RagforgeLakehouseRunFailed`, `RagforgeLakehouseCorpusNotReproducible`), a dashboard row, and
+  the lakehouse runbook.
+- Migration 0010: the catalog tables, `lakehouse_commits`, `lakehouse_commit_tables`,
+  `lakehouse_exports`, `lakehouse_evaluation_pins`. Its downgrade refuses to drop commits.
+
+Decisions:
+
+- PostgreSQL stays the control plane. Data flows one way, and no pipeline module may import the
+  lakehouse. Tests enforce it.
+- A ledger of exported records instead of a timestamp watermark, because `created_at` is set
+  when a transaction starts, so a slow one would be missed.
+- Runs of `lakehouse_*` stages are not exported. Otherwise every sync would create work for
+  the next one.
+- Every Iceberg table gets a storage location of its own. Maintenance deletes unknown files
+  under a table's location, and a shared one could hold the files of another database.
+- PyIceberg 0.12 deletes no files when it expires snapshots, and has no compaction, so both are
+  implemented here. Before it deletes anything, maintenance checks that every referenced file
+  of every table exists.
+- Trino is not introduced. ADR-017 lists the conditions that would justify it.
+
+Verified locally on 2026-12-22:
+
+- Ruff format and check passed, and strict mypy passed on 84 source files.
+- 325 unit tests (82 new) and 156 integration tests (44 new) passed, against PostgreSQL 17,
+  MinIO, Qdrant 1.15.4, and Redpanda v26.2.8. They ran in six parts, at most two at once. One
+  unit test failed in the first run, because it took a write to the DuckDB file for one to
+  PostgreSQL. It passed after its pattern was corrected.
+- promtool `check config`, `check rules`, and `test rules` passed: 17 alerts, 12 recording rules.
+- The wheel contains the dbt project.
+- Exit criteria:
+  - *Responsibilities are documented and enforced.* `docs/lakehouse.md` and ADR-017 describe
+    them. Tests read the source for forbidden imports and writes, compare every other
+    PostgreSQL table before and after a sync, and load the API without the extra.
+  - *Time travel reproduces a prior evaluation corpus.* After documents were changed, deleted,
+    and garbage-collected in PostgreSQL, `corpus` returned the recorded digest and the original
+    texts, for BM25 and for vector evaluations whose embedding sets no longer exist.
+  - *Schema evolution and a backfill complete without a reset.* Tables filled at version 1 in
+    three monthly partitions were evolved and backfilled in two runs. Table UUIDs, earlier
+    commits, and all other values were unchanged. A stopped backfill resumed.
+- A sync process was killed twice, before the first commit ever and in a later batch. The
+  next sync exported every record exactly once.
+- Deliberate faults in each module were caught by its tests, for example ignored pins,
+  expiry without the lock check, a report reset per attempt, and external access left on.
+- An end-to-end check ran the README commands as separate processes on a scratch database: 34
+  documents and 4 evaluations. After one document was rewritten, one deleted, and garbage
+  collected, the old corpus came back with its digest (34 documents, 207 chunks), and all 152
+  checks passed.
+
+Remote CI has not yet run these changes.
+
+Known limitations:
+
+- Records that PostgreSQL deletes before any sync are not in the lakehouse.
+- A corpus that existed only between two syncs is marked `diverged` and cannot be reproduced.
+- The digest in PostgreSQL proves which chunk sets were evaluated. Their contents are checked
+  by digests that are stored in Iceberg.
+- A sync batch, a partition in a backfill or compaction, and a query result must fit in memory.
+- Not tested: partitions large enough for several files after compaction, deletion of more than
+  1000 files at once, and reading the tables with an engine other than PyIceberg.
+- `reconcile` compares only the size of Silver objects. A damaged object of the same size makes
+  every sync fail until it is deleted and repaired (runbook).
+- The new dashboard row was checked for structure, not opened in Grafana. Its two panels on
+  Iceberg operations stay empty while only the API is scraped.

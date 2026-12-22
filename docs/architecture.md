@@ -11,6 +11,8 @@ flowchart LR
     RAGForge --> MinIO
     RAGForge --> Qdrant
     RAGForge -->|optional| Redpanda
+    RAGForge -->|optional| Lakehouse[Iceberg tables on MinIO]
+    Lakehouse --> Analysts[DuckDB and dbt]
 ```
 
 ## Containers
@@ -26,6 +28,9 @@ flowchart LR
     PG -->|outbox| Relay[Relay]
     Relay --> Redpanda[(Redpanda topics)]
     Redpanda --> Workers
+    PG -->|read-only export| Lake[(Iceberg tables on MinIO)]
+    Object -->|Silver text| Lake
+    Lake --> Duck[DuckDB queries and dbt tests]
     Pipeline --> Telemetry[Structured logs, traces, and metrics]
     Telemetry -->|OTLP| Jaeger[(Jaeger traces)]
     Prometheus[Prometheus and alert rules] -->|scrape /metrics| CLI
@@ -117,3 +122,14 @@ events therefore change nothing. Transient failures are retried on a topic of th
 consumer, and events it gives up on are kept in `dead_letters` for selective replay.
 PostgreSQL stays the only source of truth: losing the broker's data loses no
 document, and a backfill finishes the work. See [events.md](events.md).
+
+## Lakehouse
+
+`ragforge lakehouse sync` copies finished records from PostgreSQL, and texts from Silver,
+to seven Iceberg tables on MinIO. Data never flows back, and no stage reads the tables.
+Iceberg commits single tables, so a row in `lakehouse_commits` names the snapshot of every
+table that belongs together, and the export of a record is entered in the same
+transaction. Readers go through a commit. A recorded evaluation is pinned to the commit
+whose corpus has the digest it measured, so that corpus can be read again after the
+documents changed. DuckDB and dbt query and validate the tables. See
+[lakehouse.md](lakehouse.md) and [ADR-017](adrs/017-one-way-lakehouse.md).

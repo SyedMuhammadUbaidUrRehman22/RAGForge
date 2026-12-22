@@ -18,6 +18,10 @@ the API request or CLI command that tagged the run, and flushes its spans before
 returns because steps may run in short-lived processes. The document sensor tags the run
 it requests for a document with the correlation of the ingestion run that made the
 change, so a document uploaded with ``X-Correlation-ID: X`` is processed under X.
+
+Lakehouse. With the ``lakehouse`` extra installed there is also a `lakehouse_export` asset,
+a validation job, and a maintenance job. The export follows the evaluation in its job, so
+the corpus an evaluation measured is exported and pinned before it can change.
 """
 
 from collections.abc import Callable, Iterator, Sequence
@@ -25,8 +29,9 @@ from contextlib import contextmanager
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from functools import cached_property
+from importlib.util import find_spec
 from pathlib import Path
-from typing import Any, cast
+from typing import TYPE_CHECKING, Any, cast
 from uuid import UUID
 
 import dagster as dg
@@ -54,6 +59,9 @@ from ragforge.orchestration.pipeline import (
 from ragforge.orchestration.reconciliation import CHECKS, Check, Reconciler
 from ragforge.processing.stage import is_transient, persistable_message
 from ragforge.retrieval.service import RetrievalService
+
+if TYPE_CHECKING:
+    from ragforge.lakehouse.store import Lakehouse
 
 DOCUMENTS = dg.DynamicPartitionsDefinition(name="documents")
 DAYS = dg.DailyPartitionsDefinition(start_date="2024-01-01", timezone="UTC")
@@ -84,6 +92,7 @@ DESCRIPTIONS = {
     "vector_index": "Qdrant points of the embedding set.",
 }
 SENSOR_BATCH = 500
+LAKEHOUSE_INSTALLED = find_spec("pyiceberg") is not None
 
 
 @dataclass
@@ -103,6 +112,12 @@ class Platform:
     @cached_property
     def retrieval(self) -> RetrievalService:
         return RetrievalService(self.services.engine, self.services.indexing.client, self.settings)
+
+    @cached_property
+    def lakehouse(self) -> "Lakehouse":
+        from ragforge.lakehouse.store import Lakehouse
+
+        return Lakehouse(self.services.engine, self.services.ingestion.objects, self.settings)
 
     def ingestion_correlation(self, document: UUID, changed_at: datetime) -> UUID | None:
         """Correlation of the ingestion run that changed `document` at `changed_at`.
@@ -301,6 +316,97 @@ def retrieval_evaluation(context: dg.AssetExecutionContext) -> Iterator[dg.Mater
     yield dg.MaterializeResult(metadata=metadata)
 
 
+def lakehouse_failure(stage: str, error: Exception) -> Exception:
+    """Transient errors as they are, for the retry policy; others as a final failure."""
+
+    if is_transient(error):
+        return error
+    return dg.Failure(
+        description=persistable_message(stage, error),
+        metadata={"stage": stage, "error_type": type(error).__name__},
+        allow_retries=False,
+    )
+
+
+def lakehouse_assets(policy: dg.RetryPolicy | None) -> list[dg.AssetsDefinition]:
+    """The export asset, or nothing without the `lakehouse` extra."""
+
+    if not LAKEHOUSE_INSTALLED:
+        return []
+
+    @dg.asset(
+        name="lakehouse_export",
+        deps=["retrieval_evaluation"],
+        group_name="lakehouse",
+        description="Iceberg tables brought up to date with PostgreSQL, and new evaluations "
+        "pinned to the snapshots that reproduce their corpus.",
+        retry_policy=policy,
+        required_resource_keys={RESOURCE},
+    )
+    def lakehouse_export(context: dg.AssetExecutionContext) -> dg.MaterializeResult[None]:
+        from ragforge.lakehouse.corpora import EvaluationCorpora
+        from ragforge.lakehouse.sync import LakehouseSync
+
+        lakehouse = _platform(context).lakehouse
+        with step_scope(context, {"dagster.asset": "lakehouse_export"}) as correlation:
+            try:
+                report = LakehouseSync(lakehouse).sync(correlation)
+                pins = EvaluationCorpora(lakehouse).pin_pending()
+            except Exception as error:
+                raise lakehouse_failure("lakehouse_sync", error) from error
+        metadata: dict[str, Any] = {
+            "run_id": str(report.run_id),
+            "outcome": report.outcome,
+            "commits": report.commits,
+            "evaluations_pinned": sum(pin.status == "pinned" for pin in pins),
+            "evaluations_diverged": sum(pin.status == "diverged" for pin in pins),
+        }
+        metadata.update({f"exported/{name}": count for name, count in report.exported.items()})
+        return dg.MaterializeResult(metadata=metadata)
+
+    return [lakehouse_export]
+
+
+@dg.op(required_resource_keys={RESOURCE})
+def validate_lakehouse(context: dg.OpExecutionContext) -> None:
+    """Build the dbt models over the latest complete commit and run every data test."""
+
+    from ragforge.lakehouse.validation import LakehouseValidator
+
+    with step_scope(context, {"dagster.op": "validate_lakehouse"}) as correlation:
+        try:
+            report = LakehouseValidator(_platform(context).lakehouse).validate(
+                correlation_id=correlation
+            )
+        except Exception as error:
+            raise lakehouse_failure("lakehouse_validation", error) from error
+    context.log.info(
+        f"commit {report.commit_id}: {report.models} models built, {report.checks} checks passed"
+    )
+
+
+@dg.op(
+    required_resource_keys={RESOURCE},
+    config_schema={"dry_run": dg.Field(bool, default_value=False)},
+)
+def maintain_lakehouse(context: dg.OpExecutionContext) -> None:
+    """Compact small files, expire old snapshots, and delete unreferenced files."""
+
+    from ragforge.lakehouse.maintenance import LakehouseMaintenance
+
+    with step_scope(context, {"dagster.op": "maintain_lakehouse"}) as correlation:
+        try:
+            report = LakehouseMaintenance(_platform(context).lakehouse).maintain(
+                context.op_config["dry_run"], correlation
+            )
+        except Exception as error:
+            raise lakehouse_failure("lakehouse_maintenance", error) from error
+    context.log.info(
+        f"{len(report.compacted)} partitions compacted, {len(report.expired_commits)} commits "
+        f"expired, {report.deleted_files} files ({report.deleted_bytes} bytes) deleted"
+    )
+
+
 @dg.op(
     required_resource_keys={RESOURCE},
     config_schema={
@@ -437,6 +543,31 @@ def operation_jobs(policy: dg.RetryPolicy | None) -> list[dg.JobDefinition]:
     return [date_backfill_job, reconciliation_job, ingestion_job]
 
 
+def lakehouse_jobs(policy: dg.RetryPolicy | None) -> list[dg.JobDefinition]:
+    """The validation and maintenance jobs, or nothing without the `lakehouse` extra."""
+
+    if not LAKEHOUSE_INSTALLED:
+        return []
+
+    @dg.job(
+        name="lakehouse_validation_job",
+        op_retry_policy=policy,
+        description="dbt models and data tests over the latest lakehouse commit, in DuckDB.",
+    )
+    def lakehouse_validation_job() -> None:
+        validate_lakehouse()
+
+    @dg.job(
+        name="lakehouse_maintenance_job",
+        op_retry_policy=policy,
+        description="Compaction, snapshot retention, and removal of unreferenced files.",
+    )
+    def lakehouse_maintenance_job() -> None:
+        maintain_lakehouse()
+
+    return [lakehouse_validation_job, lakehouse_maintenance_job]
+
+
 document_job = dg.define_asset_job(
     "document_pipeline",
     selection=dg.AssetSelection.groups("documents"),
@@ -448,7 +579,16 @@ processing_job = dg.define_asset_job(
     description="Every stage after ingestion for one document partition.",
 )
 evaluation_job = dg.define_asset_job(
-    "retrieval_evaluation_job", selection=dg.AssetSelection.assets("retrieval_evaluation")
+    "retrieval_evaluation_job",
+    selection=dg.AssetSelection.assets(
+        "retrieval_evaluation", *(["lakehouse_export"] if LAKEHOUSE_INSTALLED else [])
+    ),
+    description="Evaluate retrieval, then export and pin the corpus it measured.",
+)
+lakehouse_export_job = dg.define_asset_job(
+    "lakehouse_export_job",
+    selection=dg.AssetSelection.assets("lakehouse_export"),
+    description="Bring the Iceberg tables up to date with PostgreSQL.",
 )
 
 
@@ -559,16 +699,29 @@ def document_sensor(
 
 
 def schedules(
-    backfill: dg.JobDefinition, reconciliation: dg.JobDefinition
+    backfill: dg.JobDefinition,
+    reconciliation: dg.JobDefinition,
+    lakehouse: Sequence[dg.JobDefinition] = (),
 ) -> list[dg.ScheduleDefinition]:
     """Daily backfill of the previous day, nightly repair and garbage collection, and weekly
-    evaluation."""
+    evaluation. With a lakehouse: an hourly export, nightly maintenance and validation."""
 
     daily = dg.build_schedule_from_partitioned_job(
         backfill, hour_of_day=1, name="daily_documents_schedule"
     )
     # Only asset jobs give an unresolved schedule; an op job's is resolved.
     assert isinstance(daily, dg.ScheduleDefinition)
+    exporting = []
+    if lakehouse:
+        validation, maintenance = lakehouse
+        exporting = [
+            dg.ScheduleDefinition(name=name, job=job, cron_schedule=cron, execution_timezone="UTC")
+            for name, job, cron in (
+                ("lakehouse_export_schedule", lakehouse_export_job, "15 * * * *"),
+                ("lakehouse_maintenance_schedule", maintenance, "30 3 * * *"),
+                ("lakehouse_validation_schedule", validation, "0 5 * * *"),
+            )
+        ]
     return [
         daily,
         dg.ScheduleDefinition(
@@ -584,6 +737,7 @@ def schedules(
             cron_schedule="0 4 * * 1",
             execution_timezone="UTC",
         ),
+        *exporting,
     ]
 
 
@@ -598,11 +752,22 @@ def build_definitions(
     settings = settings or get_settings()
     policy = policy or retry_policy(settings)
     backfill, reconciliation, ingestion = operation_jobs(policy)
+    exports = lakehouse_assets(policy)
+    lakehouse = lakehouse_jobs(policy)
     return dg.Definitions(
-        assets=[*document_assets(policy), retrieval_evaluation, *extra_assets],
-        jobs=[document_job, processing_job, evaluation_job, backfill, reconciliation, ingestion],
+        assets=[*document_assets(policy), retrieval_evaluation, *exports, *extra_assets],
+        jobs=[
+            document_job,
+            processing_job,
+            evaluation_job,
+            backfill,
+            reconciliation,
+            ingestion,
+            *([lakehouse_export_job] if exports else []),
+            *lakehouse,
+        ],
         sensors=[document_sensor],
-        schedules=schedules(backfill, reconciliation),
+        schedules=schedules(backfill, reconciliation, lakehouse),
         resources=resources or {RESOURCE: ragforge_resource},
     )
 

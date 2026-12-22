@@ -2,7 +2,8 @@
 
 import os
 from collections.abc import Iterator
-from uuid import uuid4
+from typing import TYPE_CHECKING
+from uuid import UUID, uuid4
 
 import pytest
 from alembic import command
@@ -19,6 +20,10 @@ from ragforge.processing.chunking.service import ChunkingService
 from ragforge.processing.service import NormalizationService
 from ragforge.retrieval.lexical import LexicalIndexService
 from ragforge.retrieval.service import RetrievalService
+from ragforge.storage.runs import RunSubject, start_run
+
+if TYPE_CHECKING:
+    from ragforge.lakehouse.store import Lakehouse
 
 
 @pytest.fixture
@@ -116,3 +121,35 @@ def lexical(ingestion: IngestionService) -> LexicalIndexService:
 @pytest.fixture
 def retrieval(indexing: IndexingService) -> RetrievalService:
     return RetrievalService(indexing.engine, indexing.client, indexing.settings)
+
+
+@pytest.fixture
+def lakehouse(ingestion: IngestionService) -> Iterator["Lakehouse"]:
+    """A lakehouse on the test's own schema and bucket, with no tables yet."""
+
+    pytest.importorskip("pyiceberg", reason="needs the lakehouse extra")
+    from ragforge.lakehouse.store import Lakehouse
+
+    settings = ingestion.settings.model_copy(
+        update={
+            "lakehouse_bucket": "test-lakehouse-" + uuid4().hex,
+            "lakehouse_lock_timeout_seconds": 2,
+        }
+    )
+    try:
+        yield Lakehouse(ingestion.engine, ingestion.objects, settings)
+    finally:
+        bucket, client = settings.lakehouse_bucket, ingestion.objects
+        if client.bucket_exists(bucket):
+            for item in client.list_objects(bucket, recursive=True):
+                client.remove_object(bucket, item.object_name)
+            client.remove_bucket(bucket)
+
+
+def record_run(engine: Engine, stage: str = "lakehouse_sync") -> UUID:
+    """A running pipeline run, which every lakehouse commit must belong to."""
+
+    run = uuid4()
+    with engine.begin() as connection:
+        start_run(connection, run, uuid4(), stage, RunSubject("corpus", "lakehouse"))
+    return run

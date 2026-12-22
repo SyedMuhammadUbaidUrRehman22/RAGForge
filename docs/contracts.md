@@ -121,3 +121,14 @@ freeze each published version. See [events.md](events.md).
 
 `DeadLetter`, `DeadLetterFilter`, and `EventStatus` describe operations, so they live in
 `ragforge.events.dead_letters`.
+
+## Version-one changes in M9
+
+`LakehouseCommit` names the Iceberg snapshot of every table that belongs together, as a
+`LakehouseTableState` each, and `EvaluationPin` says which commit reproduces the corpus of a
+recorded evaluation. The Iceberg tables are contracts too. They are defined in
+`ragforge.lakehouse.tables`, with a description of every column, and version by table: a new
+version only adds optional columns or widens a type, `record_version` tells which version
+wrote a row, and a commit keeps the schema of its time. Reports of lakehouse operations live
+with their modules in `ragforge.lakehouse`. Run subjects of the `lakehouse_*` stages have
+`input_type` `corpus` and `input_id` `lakehouse`. See [lakehouse.md](lakehouse.md).

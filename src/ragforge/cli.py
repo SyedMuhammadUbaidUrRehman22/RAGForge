@@ -2,15 +2,17 @@
 
 from collections.abc import Iterator
 from contextlib import contextmanager
+from datetime import UTC, datetime
 from pathlib import Path
-from typing import Annotated
+from typing import TYPE_CHECKING, Annotated, Any
 from uuid import UUID, uuid4
 
+import orjson
 import structlog
 import typer
 
 from ragforge.config import Settings, get_settings
-from ragforge.domain.errors import ConflictError, NotFoundError
+from ragforge.domain.errors import ArtifactIntegrityError, ConflictError, NotFoundError
 from ragforge.embeddings.indexing import IndexingService
 from ragforge.embeddings.models import default_registry as default_embedders
 from ragforge.embeddings.service import EmbeddingService
@@ -38,9 +40,16 @@ from ragforge.retrieval.rerankers import default_registry as default_rerankers
 from ragforge.retrieval.service import RetrievalRequest, RetrievalService
 from ragforge.storage.database import make_engine
 
+if TYPE_CHECKING:
+    from ragforge.lakehouse.store import Lakehouse
+
 app = typer.Typer(help="RAGForge data infrastructure commands.")
 events_app = typer.Typer(help="Event-driven processing: relay, consumers, and dead letters.")
 app.add_typer(events_app, name="events")
+lakehouse_app = typer.Typer(
+    help="Iceberg lakehouse: export, time travel, evolution, and maintenance."
+)
+app.add_typer(lakehouse_app, name="lakehouse")
 logger = structlog.get_logger()
 
 
@@ -833,6 +842,253 @@ def discard_dead_letter(
         finally:
             engine.dispose()
     typer.echo(found.model_dump_json())
+
+
+@contextmanager
+def _lakehouse(
+    command: str, correlation_id: UUID | None = None
+) -> Iterator[tuple["Lakehouse", UUID]]:
+    """Run one lakehouse command as one trace.
+
+    Exits with 2 for an error that repeating the command cannot fix, and with 1 when storage
+    did not answer or another command holds the writer lock.
+    """
+
+    from importlib.util import find_spec
+
+    if find_spec("pyiceberg") is None:
+        typer.echo("error: this command needs the lakehouse extra (pyiceberg)", err=True)
+        raise typer.Exit(2)
+    from sqlalchemy.exc import OperationalError
+
+    from ragforge.lakehouse.errors import LakehouseUnavailableError
+    from ragforge.lakehouse.store import Lakehouse
+
+    settings = get_settings()
+    with traced(f"lakehouse-{command}", settings, correlation_id) as correlation:
+        lakehouse = Lakehouse.from_settings(settings)
+        try:
+            yield lakehouse, correlation
+        except (ArtifactIntegrityError, ConflictError, NotFoundError, ValueError) as error:
+            typer.echo(f"error: {error}", err=True)
+            raise typer.Exit(2) from error
+        except (LakehouseUnavailableError, OperationalError) as error:
+            reason = (
+                "PostgreSQL did not answer, or another lakehouse command is running"
+                if isinstance(error, OperationalError)
+                else str(error)
+            )
+            typer.echo(f"error: {reason}; run the command again", err=True)
+            raise typer.Exit(1) from error
+        finally:
+            lakehouse.engine.dispose()
+
+
+def _json(value: Any) -> str:
+    return orjson.dumps(value, default=str).decode()
+
+
+@lakehouse_app.command("sync")
+def lakehouse_sync(correlation_id: UUID | None = None) -> None:
+    """Export what PostgreSQL has and the lakehouse lacks, then pin new evaluations.
+
+    A repeated sync does nothing. Prints the report and the pins made as one JSON line.
+    """
+
+    with _lakehouse("sync", correlation_id) as (lakehouse, correlation):
+        from ragforge.lakehouse.corpora import EvaluationCorpora
+        from ragforge.lakehouse.sync import LakehouseSync
+
+        report = LakehouseSync(lakehouse).sync(correlation)
+        pins = EvaluationCorpora(lakehouse).pin_pending()
+    typer.echo(
+        _json(report.model_dump(mode="json") | {"pins": [p.model_dump(mode="json") for p in pins]})
+    )
+
+
+@lakehouse_app.command("status")
+def lakehouse_status() -> None:
+    """Print the latest commit, records not exported yet, and rows behind the schema."""
+
+    with _lakehouse("status") as (lakehouse, _):
+        from ragforge.lakehouse.evolution import LakehouseEvolution
+        from ragforge.lakehouse.ledger import pending_counts
+
+        head = lakehouse.head()
+        with lakehouse.engine.connect() as connection:
+            pending = pending_counts(connection)
+        found = {
+            "head": head.model_dump(mode="json") if head else None,
+            "pending_records": pending,
+            "tables_to_evolve": [
+                name
+                for name, definition in lakehouse.definitions.items()
+                if head and head.tables[name].schema_version < definition.version
+            ],
+            "rows_to_backfill": LakehouseEvolution(lakehouse).outdated_rows() if head else {},
+        }
+    typer.echo(_json(found))
+
+
+@lakehouse_app.command("commits")
+def lakehouse_commits(limit: Annotated[int, typer.Option(min=1, max=1000)] = 20) -> None:
+    """Print the latest commits, one JSON line each, newest first."""
+
+    with _lakehouse("commits") as (lakehouse, _):
+        found = lakehouse.commits(limit)
+    for commit in found:
+        typer.echo(commit.model_dump_json())
+
+
+@lakehouse_app.command("evolve")
+def lakehouse_evolve(correlation_id: UUID | None = None) -> None:
+    """Bring every table to the current schema. Changes metadata only; rewrites no data."""
+
+    with _lakehouse("evolve", correlation_id) as (lakehouse, correlation):
+        from ragforge.lakehouse.evolution import LakehouseEvolution
+
+        report = LakehouseEvolution(lakehouse).evolve(correlation)
+    typer.echo(report.model_dump_json())
+
+
+@lakehouse_app.command("backfill")
+def lakehouse_backfill(
+    table: Annotated[
+        list[str] | None, typer.Option(help="History table to backfill (repeatable; default all)")
+    ] = None,
+    max_partitions: Annotated[int | None, typer.Option(min=1)] = None,
+    correlation_id: UUID | None = None,
+) -> None:
+    """Fill columns added by an evolution in rows written before it, one partition at a time.
+
+    Every partition is committed on its own, so a stopped backfill continues where it was.
+    """
+
+    with _lakehouse("backfill", correlation_id) as (lakehouse, correlation):
+        from ragforge.lakehouse.evolution import LakehouseEvolution
+
+        report = LakehouseEvolution(lakehouse).backfill(table, max_partitions, correlation)
+    typer.echo(report.model_dump_json())
+
+
+@lakehouse_app.command("maintain")
+def lakehouse_maintain(
+    dry_run: Annotated[bool, typer.Option("--dry-run", help="Report only")] = False,
+    correlation_id: UUID | None = None,
+) -> None:
+    """Compact small files, expire old commits, and delete files nothing refers to.
+
+    Commits that a recorded evaluation needs are kept until `release`.
+    """
+
+    with _lakehouse("maintain", correlation_id) as (lakehouse, correlation):
+        from ragforge.lakehouse.maintenance import LakehouseMaintenance
+
+        report = LakehouseMaintenance(lakehouse).maintain(dry_run, correlation)
+    typer.echo(report.model_dump_json())
+
+
+@lakehouse_app.command("validate")
+def lakehouse_validate(
+    commit: Annotated[int | None, typer.Option(help="Commit ID (default the latest)")] = None,
+    path: Annotated[Path | None, typer.Option(help="DuckDB file to write")] = None,
+    correlation_id: UUID | None = None,
+) -> None:
+    """Load a commit into DuckDB, build the dbt models, and run every data test.
+
+    The DuckDB file stays for queries. Failed checks print the report and exit with 1.
+    """
+
+    with _lakehouse("validate", correlation_id) as (lakehouse, correlation):
+        from ragforge.lakehouse.validation import LakehouseChecksFailedError, LakehouseValidator
+
+        chosen = lakehouse.commit(commit) if commit is not None else None
+        try:
+            report = LakehouseValidator(lakehouse).validate(chosen, path, correlation)
+        except LakehouseChecksFailedError as error:
+            typer.echo(error.report.model_dump_json())
+            typer.echo(f"error: {error}", err=True)
+            raise typer.Exit(1) from error
+    typer.echo(report.model_dump_json())
+
+
+@lakehouse_app.command("query")
+def lakehouse_query(
+    sql: str,
+    commit: Annotated[int | None, typer.Option(help="Commit ID (default the latest)")] = None,
+    as_of: Annotated[
+        str | None, typer.Option(help="ISO 8601 time; UTC when it names no offset")
+    ] = None,
+    evaluation: Annotated[UUID | None, typer.Option(help="Corpus of this evaluation run")] = None,
+) -> None:
+    """Run one SELECT over the lakehouse as of a commit, one JSON line per row."""
+
+    if sum(option is not None for option in (commit, as_of, evaluation)) > 1:
+        typer.echo("error: give one of --commit, --as-of, and --evaluation", err=True)
+        raise typer.Exit(2)
+    with _lakehouse("query") as (lakehouse, _):
+        from ragforge.lakehouse.corpora import EvaluationCorpora
+        from ragforge.lakehouse.query import query
+
+        if commit is not None:
+            chosen = lakehouse.commit(commit)
+        elif as_of is not None:
+            moment = datetime.fromisoformat(as_of)
+            chosen = lakehouse.commit_as_of(moment if moment.tzinfo else moment.replace(tzinfo=UTC))
+        elif evaluation is not None:
+            chosen = EvaluationCorpora(lakehouse).commit_of(evaluation)
+        else:
+            head = lakehouse.head()
+            if head is None:
+                raise ConflictError("the lakehouse is empty; run `ragforge lakehouse sync`")
+            chosen = head
+        rows = query(lakehouse, sql, chosen)
+    for row in rows.to_pylist():
+        typer.echo(_json(row))
+
+
+@lakehouse_app.command("pins")
+def lakehouse_pins() -> None:
+    """Print which commit reproduces the corpus of each recorded evaluation."""
+
+    with _lakehouse("pins") as (lakehouse, _):
+        from ragforge.lakehouse.corpora import EvaluationCorpora
+
+        found = EvaluationCorpora(lakehouse).pins()
+    for pin in found:
+        typer.echo(pin.model_dump_json())
+
+
+@lakehouse_app.command("corpus")
+def lakehouse_corpus(
+    evaluation_run_id: UUID,
+    output: Annotated[Path | None, typer.Option(help="Write its chunks as JSON Lines")] = None,
+) -> None:
+    """Reproduce the corpus an evaluation measured, and prove it by its recorded digest."""
+
+    with _lakehouse("corpus") as (lakehouse, _):
+        from ragforge.lakehouse.corpora import EvaluationCorpora
+
+        corpora = EvaluationCorpora(lakehouse)
+        if output is None:
+            found = corpora.reproduce(evaluation_run_id)
+        else:
+            found = corpora.export(evaluation_run_id, output)
+    typer.echo(found.model_dump_json())
+
+
+@lakehouse_app.command("release")
+def lakehouse_release(
+    evaluation_run_id: UUID,
+    note: Annotated[str, typer.Option(help="Why its corpus is no longer needed")],
+) -> None:
+    """Let retention expire the corpus of an evaluation. It cannot be reproduced afterwards."""
+
+    with _lakehouse("release") as (lakehouse, _):
+        from ragforge.lakehouse.corpora import EvaluationCorpora
+
+        pin = EvaluationCorpora(lakehouse).release(evaluation_run_id, note)
+    typer.echo(pin.model_dump_json())
 
 
 if __name__ == "__main__":

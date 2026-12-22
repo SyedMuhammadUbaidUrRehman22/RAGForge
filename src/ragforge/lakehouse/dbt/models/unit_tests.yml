@@ -1,0 +1,100 @@
+version: 2
+
+unit_tests:
+  - name: stage_daily_counts_runs_once_and_attempts_each_on_the_utc_day
+    description: >-
+      A retried run counts once; a run that started before midnight UTC stays on that day,
+      whatever offset its timestamp is written with; a run without an attempt has no attempts.
+    model: stage_daily
+    given:
+      - input: source('raw', 'pipeline_facts')
+        rows:
+          - {run_id: a, stage: chunking, run_status: succeeded, attempt_count: 2, attempt_id: a1,
+             attempt_status: failed, duration_seconds: 1.0, byte_count: null,
+             run_started_at: "2026-03-02 01:30:00+02:00"}
+          - {run_id: a, stage: chunking, run_status: succeeded, attempt_count: 2, attempt_id: a2,
+             attempt_status: succeeded, duration_seconds: 3.0, byte_count: 100,
+             run_started_at: "2026-03-02 01:30:00+02:00"}
+          - {run_id: b, stage: chunking, run_status: failed, attempt_count: 1, attempt_id: b1,
+             attempt_status: failed, duration_seconds: 5.0, byte_count: null,
+             run_started_at: "2026-03-01 12:00:00+00:00"}
+          - {run_id: c, stage: chunking, run_status: failed, attempt_count: 0, attempt_id: null,
+             attempt_status: null, duration_seconds: null, byte_count: null,
+             run_started_at: "2026-03-01 23:59:59+00:00"}
+          - {run_id: d, stage: chunking, run_status: succeeded, attempt_count: 1, attempt_id: d1,
+             attempt_status: succeeded, duration_seconds: 2.0, byte_count: 7,
+             run_started_at: "2026-03-02 00:00:00+00:00"}
+    expect:
+      rows:
+        - {day: "2026-03-01", stage: chunking, runs: 3, failed_runs: 2, attempts: 3,
+           failed_attempts: 2, retried_runs: 1, failure_rate: 0.666667,
+           median_duration_seconds: 3.0, p95_duration_seconds: 4.8, bytes: 100}
+        - {day: "2026-03-02", stage: chunking, runs: 1, failed_runs: 0, attempts: 1,
+           failed_attempts: 0, retried_runs: 0, failure_rate: 0.0,
+           median_duration_seconds: 2.0, p95_duration_seconds: 2.0, bytes: 7}
+
+  - name: retrieval_quality_compares_runs_of_the_same_questions_and_configuration
+    description: >-
+      Metrics are means over the questions, and the change is against the previous run with the
+      same dataset digest, configuration, and k; other runs start their own series.
+    model: retrieval_quality
+    given:
+      - input: source('raw', 'evaluation_results')
+        rows:
+          - {evaluation_run_id: first, example_id: q1, dataset_sha256: d, k: 5,
+             configuration_fingerprint: f, recall: 0.0, ndcg: 0.25,
+             evaluated_at: "2026-03-01 10:00:00+00:00"}
+          - {evaluation_run_id: first, example_id: q2, dataset_sha256: d, k: 5,
+             configuration_fingerprint: f, recall: 1.0, ndcg: 0.75,
+             evaluated_at: "2026-03-01 10:00:00+00:00"}
+          - {evaluation_run_id: second, example_id: q1, dataset_sha256: d, k: 5,
+             configuration_fingerprint: f, recall: 1.0, ndcg: 0.75,
+             evaluated_at: "2026-03-02 10:00:00+00:00"}
+          - {evaluation_run_id: other-dataset, example_id: q1, dataset_sha256: e, k: 5,
+             configuration_fingerprint: f, recall: 1.0, ndcg: 1.0,
+             evaluated_at: "2026-03-03 10:00:00+00:00"}
+          - {evaluation_run_id: other-configuration, example_id: q1, dataset_sha256: d, k: 5,
+             configuration_fingerprint: g, recall: 1.0, ndcg: 1.0,
+             evaluated_at: "2026-03-03 10:00:00+00:00"}
+          - {evaluation_run_id: other-k, example_id: q1, dataset_sha256: d, k: 10,
+             configuration_fingerprint: f, recall: 1.0, ndcg: 1.0,
+             evaluated_at: "2026-03-03 10:00:00+00:00"}
+    expect:
+      rows:
+        - {evaluation_run_id: first, recall: 0.5, ndcg: 0.5, previous_evaluation_run_id: null,
+           recall_change: null, ndcg_change: null}
+        - {evaluation_run_id: second, recall: 1.0, ndcg: 0.75, previous_evaluation_run_id: first,
+           recall_change: 0.5, ndcg_change: 0.25}
+        - {evaluation_run_id: other-dataset, recall: 1.0, ndcg: 1.0,
+           previous_evaluation_run_id: null, recall_change: null, ndcg_change: null}
+        - {evaluation_run_id: other-configuration, recall: 1.0, ndcg: 1.0,
+           previous_evaluation_run_id: null, recall_change: null, ndcg_change: null}
+        - {evaluation_run_id: other-k, recall: 1.0, ndcg: 1.0,
+           previous_evaluation_run_id: null, recall_change: null, ndcg_change: null}
+
+  - name: chunking_profile_counts_a_repeated_character_once_per_later_chunk
+    description: >-
+      Overlap is measured within a set, against everything earlier chunks cover: the third
+      chunk of set s lies inside the second, so all of it is repeated.
+    model: chunking_profile
+    given:
+      - input: source('raw', 'chunks')
+        rows:
+          - {chunking_fingerprint: f, chunk_set_id: s, token_count: 4, start_offset: 0,
+             end_offset: 10}
+          - {chunking_fingerprint: f, chunk_set_id: s, token_count: 6, start_offset: 6,
+             end_offset: 20}
+          - {chunking_fingerprint: f, chunk_set_id: s, token_count: 2, start_offset: 12,
+             end_offset: 18}
+          - {chunking_fingerprint: f, chunk_set_id: t, token_count: 8, start_offset: 0,
+             end_offset: 10}
+          - {chunking_fingerprint: g, chunk_set_id: u, token_count: 3, start_offset: 0,
+             end_offset: 5}
+          - {chunking_fingerprint: g, chunk_set_id: u, token_count: 3, start_offset: 7,
+             end_offset: 12}
+    expect:
+      rows:
+        - {chunking_fingerprint: f, chunk_sets: 2, chunks: 4, tokens: 20, min_tokens: 2,
+           median_tokens: 5.0, max_tokens: 8, overlap_share: 0.25}
+        - {chunking_fingerprint: g, chunk_sets: 1, chunks: 2, tokens: 6, min_tokens: 3,
+           median_tokens: 3.0, max_tokens: 3, overlap_share: 0.0}

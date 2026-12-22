@@ -63,6 +63,19 @@ Storage bytes (`ragforge_storage_bytes{layer}`)
     four layers are supported by the schema. The records and bytes queries scan
     `chunks` and `embedding_vectors`, so they are cached longer (`storage_cache_seconds`).
 
+Lakehouse (all zero until the lakehouse is used)
+    Read from the control tables of migration 0010, never from Iceberg, so the API needs no
+    `lakehouse` extra: `ragforge.lakehouse.ledger` is the only lakehouse module imported.
+    `ragforge_lakehouse_pending_records{table}` counts records not exported to each history
+    table. It scans the run and set tables, which grow without bound, so it is cached like
+    the storage queries. State tables are replaced whole and have nothing to count.
+    `ragforge_lakehouse_commits{state}` counts `retained` and `expired` commits, and
+    `ragforge_lakehouse_evaluation_pins{status}` the pins by status.
+    `ragforge_lakehouse_source_timestamp_seconds` is when the latest commit read PostgreSQL;
+    it has no sample before the first commit. `ragforge_lakehouse_table_rows{table}`,
+    `..._table_files{table}`, and `..._table_bytes{table}` describe the live data of that
+    commit, not everything in the bucket, which also holds older snapshots and metadata.
+
 Failure
     `collect()` never raises. On any database error it logs once (the error type
     only, since messages can contain the DSN) and yields just
@@ -84,6 +97,7 @@ from prometheus_client.registry import REGISTRY, Collector, CollectorRegistry
 from sqlalchemy import Connection, Engine, text
 
 from ragforge.config import Settings
+from ragforge.lakehouse import ledger
 
 logger = structlog.get_logger()
 Family = GaugeMetricFamily | CounterMetricFamily
@@ -96,6 +110,11 @@ KNOWN_STAGES = (
     "embedding",
     "indexing",
     "reconciliation",
+    "lakehouse_sync",
+    "lakehouse_evolution",
+    "lakehouse_backfill",
+    "lakehouse_maintenance",
+    "lakehouse_validation",
 )
 """Stages whose series are always exposed (as zero) so counters exist before first use."""
 BACKLOG_STAGES = ("normalization", "chunking", "lexical_indexing", "embedding", "indexing")
@@ -114,6 +133,18 @@ RECORD_KINDS = (
     "evaluation_runs",
 )
 LAYERS = ("bronze", "silver", "gold", "vectors")
+LAKEHOUSE_TABLES = (
+    "documents",
+    "corpus_sets",
+    "normalized_documents",
+    "chunks",
+    "embeddings",
+    "pipeline_facts",
+    "evaluation_results",
+)
+"""The tables of `ragforge.lakehouse.tables`, which needs the `lakehouse` extra to import."""
+COMMIT_STATES = ("retained", "expired")
+PIN_STATUSES = ("pinned", "diverged", "released")
 
 STATE_METRICS: tuple[str, ...] = (
     "ragforge_state_scrape_success",
@@ -135,6 +166,13 @@ STATE_METRICS: tuple[str, ...] = (
     "ragforge_outbox_oldest_pending_seconds",
     "ragforge_event_deliveries",
     "ragforge_dead_letters_open",
+    "ragforge_lakehouse_pending_records",
+    "ragforge_lakehouse_commits",
+    "ragforge_lakehouse_source_timestamp_seconds",
+    "ragforge_lakehouse_table_rows",
+    "ragforge_lakehouse_table_files",
+    "ragforge_lakehouse_table_bytes",
+    "ragforge_lakehouse_evaluation_pins",
 )
 """Every sample name the collector can expose, exactly as exposed."""
 
@@ -251,6 +289,16 @@ UNION ALL SELECT 'lexical_index_sets', count(*), 0 FROM lexical_index_sets
 UNION ALL SELECT 'retrieval_runs', count(*), 0 FROM retrieval_runs
 UNION ALL SELECT 'evaluation_runs', count(*), 0 FROM evaluation_runs
 """
+_LAKEHOUSE_COMMITS = """
+SELECT CASE WHEN expired_at IS NULL THEN 'retained' ELSE 'expired' END, count(*)
+FROM lakehouse_commits GROUP BY 1
+"""
+_LAKEHOUSE_HEAD = """
+SELECT EXTRACT(EPOCH FROM c.source_time), t.table_name, t.row_count, t.file_count, t.total_bytes
+FROM lakehouse_commits c JOIN lakehouse_commit_tables t ON t.commit_id = c.commit_id
+WHERE c.commit_id = (SELECT max(commit_id) FROM lakehouse_commits)
+"""
+_LAKEHOUSE_PINS = "SELECT status, count(*) FROM lakehouse_evaluation_pins GROUP BY 1"
 _KIND_LAYER = {
     "versions": "bronze",
     "normalizations": "silver",
@@ -272,6 +320,21 @@ class _Defaults:
 
 
 @dataclass(frozen=True)
+class _TableSize:
+    rows: int = 0
+    files: int = 0
+    bytes: int = 0
+
+
+@dataclass(frozen=True)
+class _Lakehouse:
+    commits: Mapping[str, int] = field(default_factory=dict)
+    source_time: float | None = None
+    tables: Mapping[str, _TableSize] = field(default_factory=dict)
+    pins: Mapping[str, int] = field(default_factory=dict)
+
+
+@dataclass(frozen=True)
 class _Operations:
     runs: Mapping[tuple[str, str], int] = field(default_factory=dict)
     running: Mapping[str, int] = field(default_factory=dict)
@@ -288,12 +351,16 @@ class _Operations:
     outbox_oldest: float = 0.0
     deliveries: Mapping[tuple[str, str], int] = field(default_factory=dict)
     dead_letters: Mapping[str, int] = field(default_factory=dict)
+    lakehouse: _Lakehouse = field(default_factory=_Lakehouse)
 
 
 @dataclass(frozen=True)
 class _Storage:
+    """The results of the queries that scan large tables, which are cached longer."""
+
     records: Mapping[str, int] = field(default_factory=dict)
     bytes: Mapping[str, int] = field(default_factory=dict)
+    lakehouse_pending: Mapping[str, int] = field(default_factory=dict)
 
 
 @dataclass(frozen=True)
@@ -384,9 +451,10 @@ def _add(totals: dict[str, int], key: str, amount: int) -> None:
 class StateCollector(Collector):
     """Exposes PostgreSQL-derived operational metrics; see the module docstring.
 
-    Results are cached: `cache_seconds` for run, attempt, quarantine, document, and
-    backlog queries, and at least `storage_cache_seconds` for the storage queries that
-    scan the chunk and vector tables. A failed refresh is cached for `cache_seconds`.
+    Results are cached: `cache_seconds` for run, attempt, quarantine, document,
+    backlog, and lakehouse commit queries, and at least `storage_cache_seconds` for the
+    storage queries that scan the chunk and vector tables and for the lakehouse's pending
+    records. A failed refresh is cached for `cache_seconds`.
     """
 
     def __init__(
@@ -527,6 +595,7 @@ class StateCollector(Collector):
             dead_letters={
                 str(row[0]): _int(row[1]) for row in connection.execute(text(_DEAD_LETTERS))
             },
+            lakehouse=_load_lakehouse(connection),
         )
 
     def _load_backlog(self, connection: Connection) -> dict[str, int]:
@@ -565,7 +634,21 @@ def _load_storage(connection: Connection) -> _Storage:
         records[kind] = _int(row[1])
         if kind in _KIND_LAYER:
             sizes[_KIND_LAYER[kind]] = _int(row[2])
-    return _Storage(records, sizes)
+    return _Storage(records, sizes, ledger.pending_counts(connection))
+
+
+def _load_lakehouse(connection: Connection) -> _Lakehouse:
+    source_time: float | None = None
+    tables: dict[str, _TableSize] = {}
+    for row in connection.execute(text(_LAKEHOUSE_HEAD)):
+        source_time = _float(row[0])
+        tables[str(row[1])] = _TableSize(_int(row[2]), _int(row[3]), _int(row[4]))
+    return _Lakehouse(
+        commits={str(row[0]): _int(row[1]) for row in connection.execute(text(_LAKEHOUSE_COMMITS))},
+        source_time=source_time,
+        tables=tables,
+        pins={str(row[0]): _int(row[1]) for row in connection.execute(text(_LAKEHOUSE_PINS))},
+    )
 
 
 def _families() -> dict[str, Family]:
@@ -630,6 +713,32 @@ def _families() -> dict[str, Family]:
         GaugeMetricFamily(
             "ragforge_dead_letters_open", "Dead letters awaiting a decision", labels=["consumer"]
         ),
+        GaugeMetricFamily(
+            "ragforge_lakehouse_pending_records",
+            "Control-plane records not exported to the lakehouse yet",
+            labels=["table"],
+        ),
+        GaugeMetricFamily("ragforge_lakehouse_commits", "Lakehouse commits", labels=["state"]),
+        GaugeMetricFamily(
+            "ragforge_lakehouse_source_timestamp_seconds",
+            "Unix time the latest lakehouse commit read PostgreSQL",
+        ),
+        GaugeMetricFamily(
+            "ragforge_lakehouse_table_rows", "Rows as of the latest commit", labels=["table"]
+        ),
+        GaugeMetricFamily(
+            "ragforge_lakehouse_table_files",
+            "Data files as of the latest commit",
+            labels=["table"],
+        ),
+        GaugeMetricFamily(
+            "ragforge_lakehouse_table_bytes",
+            "Data file bytes as of the latest commit",
+            labels=["table"],
+        ),
+        GaugeMetricFamily(
+            "ragforge_lakehouse_evaluation_pins", "Evaluation pins", labels=["status"]
+        ),
     ]
     return {family.name: family for family in families}
 
@@ -690,6 +799,26 @@ def _samples(operations: _Operations, storage: _Storage) -> list[Family]:
             )
         families["ragforge_dead_letters_open"].add_metric(
             [consumer], operations.dead_letters.get(consumer, 0)
+        )
+    lakehouse = operations.lakehouse
+    for source in ledger.SOURCES:
+        families["ragforge_lakehouse_pending_records"].add_metric(
+            [source.table], storage.lakehouse_pending.get(source.table, 0)
+        )
+    for state in COMMIT_STATES:
+        families["ragforge_lakehouse_commits"].add_metric([state], lakehouse.commits.get(state, 0))
+    if lakehouse.source_time is not None:
+        families["ragforge_lakehouse_source_timestamp_seconds"].add_metric(
+            [], lakehouse.source_time
+        )
+    for table in sorted({*LAKEHOUSE_TABLES, *lakehouse.tables}):
+        size = lakehouse.tables.get(table, _TableSize())
+        families["ragforge_lakehouse_table_rows"].add_metric([table], size.rows)
+        families["ragforge_lakehouse_table_files"].add_metric([table], size.files)
+        families["ragforge_lakehouse_table_bytes"].add_metric([table], size.bytes)
+    for status in PIN_STATUSES:
+        families["ragforge_lakehouse_evaluation_pins"].add_metric(
+            [status], lakehouse.pins.get(status, 0)
         )
     del (
         families["ragforge_state_scrape_success"],

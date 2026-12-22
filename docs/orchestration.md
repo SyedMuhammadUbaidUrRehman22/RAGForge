@@ -72,6 +72,7 @@ Qdrant client shared by all of them.
 | `embedding_set` | embedding | `gold_chunk_set` |
 | `vector_index` | indexing | `embedding_set` |
 | `retrieval_evaluation` (unpartitioned) | retrieval evaluation on `RAGFORGE_EVALUATION_DATASET` | `lexical_index`, `vector_index` |
+| `lakehouse_export` (unpartitioned; with the `lakehouse` extra) | lakehouse sync, then pinning of new evaluations | `retrieval_evaluation` |
 
 How an asset reports its result:
 
@@ -95,7 +96,13 @@ How an asset reports its result:
 | `date_backfill_job` | daily partitions (UTC, from 2024-01-01); every stage after ingestion for each document whose current version was ingested that day (`refresh_sources: true` re-reads sources first); adds missing document partitions and logs a materialization for each created output |
 | `reconciliation_job` | config `repair`, `checks`, `abandoned_after_seconds` |
 | `ingestion_job` | config `paths`: files or directories to ingest |
-| `retrieval_evaluation_job` | the evaluation asset |
+| `retrieval_evaluation_job` | the evaluation asset, then `lakehouse_export`, so the measured corpus is exported before it changes |
+| `lakehouse_export_job` | `lakehouse_export` alone |
+| `lakehouse_validation_job` | dbt models and data tests on the latest complete commit |
+| `lakehouse_maintenance_job` | compaction, retention, and file cleanup; config `dry_run` |
+
+The `lakehouse_*` definitions exist only when the `lakehouse` extra is installed
+([lakehouse.md](lakehouse.md)).
 
 **Sensor.** `document_sensor` reads the document change feed, `documents.updated_at`,
 which ingestion and deletion both set. It:
@@ -121,7 +128,10 @@ Dagster UI.
 | --- | --- | --- |
 | `daily_documents_schedule` | 01:00 | `date_backfill_job` for the previous day |
 | `reconciliation_schedule` | 02:30 | reconciliation with `repair: true` |
-| `evaluation_schedule` | Mondays 04:00 | the evaluation asset |
+| `evaluation_schedule` | Mondays 04:00 | `retrieval_evaluation_job` |
+| `lakehouse_export_schedule` | hourly at :15 | `lakehouse_export_job` |
+| `lakehouse_maintenance_schedule` | 03:30 | `lakehouse_maintenance_job` |
+| `lakehouse_validation_schedule` | 05:00 | `lakehouse_validation_job` |
 
 ## Retries
 
