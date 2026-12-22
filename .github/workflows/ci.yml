@@ -25,6 +25,7 @@ jobs:
       RAGFORGE_TEST_DATABASE_URL: postgresql+psycopg://ragforge:ragforge_dev@localhost:5432/ragforge_test
       RAGFORGE_TEST_MINIO_ENDPOINT: localhost:9000
       RAGFORGE_TEST_QDRANT_URL: http://localhost:6333
+      RAGFORGE_TEST_KAFKA_BOOTSTRAP: localhost:19092
     steps:
       - uses: actions/checkout@v4
       - uses: astral-sh/setup-uv@v6
@@ -33,7 +34,7 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
-      - run: uv sync --extra dev --extra documents --extra orchestration --extra observability --locked
+      - run: uv sync --extra dev --extra documents --extra orchestration --extra observability --extra streaming --locked
       - run: uv run ruff format --check src tests migrations
       - run: uv run ruff check src tests migrations
       - run: uv run mypy
@@ -44,6 +45,6 @@ jobs:
           docker run --rm -v "$PWD/infrastructure/prometheus:/etc/prometheus" --entrypoint promtool prom/prometheus:v3.17.0@sha256:a6f2ddb4d32d78318cb4b13444db5bc15121785be19b74599ae1067a9a20761c check config /etc/prometheus/prometheus.yml
           docker run --rm -v "$PWD/infrastructure/prometheus:/etc/prometheus" --entrypoint promtool prom/prometheus:v3.17.0@sha256:a6f2ddb4d32d78318cb4b13444db5bc15121785be19b74599ae1067a9a20761c check rules /etc/prometheus/rules/alerts.yml /etc/prometheus/rules/recording.yml
           docker run --rm -v "$PWD/infrastructure/prometheus:/etc/prometheus" --entrypoint promtool prom/prometheus:v3.17.0@sha256:a6f2ddb4d32d78318cb4b13444db5bc15121785be19b74599ae1067a9a20761c test rules /etc/prometheus/tests/alerts.test.yml
-          docker compose --profile observability config -q
-      - run: docker compose up -d --wait minio qdrant
+          docker compose --profile observability --profile streaming config -q
+      - run: docker compose --profile streaming up -d --wait minio qdrant redpanda
       - run: uv run pytest tests/integration

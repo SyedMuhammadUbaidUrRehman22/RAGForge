@@ -427,6 +427,57 @@ tests:
               description: "30 records were quarantined at normalization in the last 30 minutes."
               runbook_url: https://github.com/SyedMuhammadUbaidUrRehman22/RAGForge/blob/main/docs/runbooks/quarantine-spike.md
 
+  # RagforgeOutboxNotDraining: forced error (no relay, so the oldest event ages a minute a minute)
+  - interval: 1m
+    input_series:
+      - series: ragforge_outbox_oldest_pending_seconds
+        values: '0+60x30'
+    alert_rule_test:
+      - eval_time: 8m
+        alertname: RagforgeOutboxNotDraining
+        exp_alerts: []
+      - eval_time: 15m
+        alertname: RagforgeOutboxNotDraining
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+            exp_annotations:
+              summary: Events are not being published
+              description: "The oldest unpublished event has waited 15m 0s."
+              runbook_url: https://github.com/SyedMuhammadUbaidUrRehman22/RAGForge/blob/main/docs/runbooks/event-delivery.md
+
+  # RagforgeOutboxNotDraining: healthy (a running relay keeps the oldest event young)
+  - interval: 1m
+    input_series:
+      - series: ragforge_outbox_oldest_pending_seconds
+        values: '0 1 0 2x30'
+    alert_rule_test:
+      - eval_time: 20m
+        alertname: RagforgeOutboxNotDraining
+        exp_alerts: []
+
+  # RagforgeDeadLettersOpen: forced error (embedding gives up on 3 events); chunking has none
+  - interval: 1m
+    input_series:
+      - series: 'ragforge_dead_letters_open{consumer="embedding"}'
+        values: '0 3x30'
+      - series: 'ragforge_dead_letters_open{consumer="chunking"}'
+        values: '0x30'
+    alert_rule_test:
+      - eval_time: 3m
+        alertname: RagforgeDeadLettersOpen
+        exp_alerts: []
+      - eval_time: 10m
+        alertname: RagforgeDeadLettersOpen
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              consumer: embedding
+            exp_annotations:
+              summary: "Consumer embedding has dead letters"
+              description: "3 events of embedding await replay or discard."
+              runbook_url: https://github.com/SyedMuhammadUbaidUrRehman22/RAGForge/blob/main/docs/runbooks/event-delivery.md
+
   # Recording rules the dashboards and alerts share.
   - interval: 1m
     input_series:

@@ -19,6 +19,14 @@ class RunSubject:
     document_id: UUID | None = None
 
 
+@dataclass(frozen=True)
+class FinishedRun:
+    correlation_id: UUID
+    stage: str | None
+    document_id: UUID | None
+    input_id: str | None
+
+
 def start_run(
     connection: Connection,
     run: UUID,
@@ -85,8 +93,12 @@ def finish_attempt(
     )
 
 
-def finish_run(connection: Connection, run: UUID, status: RunStatus) -> None:
-    connection.execute(
-        text("UPDATE pipeline_runs SET status=:status, finished_at=now() WHERE run_id=:run"),
+def finish_run(connection: Connection, run: UUID, status: RunStatus) -> FinishedRun:
+    row = connection.execute(
+        text(
+            "UPDATE pipeline_runs SET status=:status, finished_at=now() WHERE run_id=:run "
+            "RETURNING correlation_id, stage, document_id, input_id"
+        ),
         {"run": run, "status": status},
-    )
+    ).one()
+    return FinishedRun(*row)

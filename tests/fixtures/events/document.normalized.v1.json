@@ -1,0 +1,18 @@
+{
+  "aggregate_id": "00000000-0000-4001-8000-000000000001",
+  "aggregate_type": "document",
+  "causation_id": "00000000-0000-400b-8000-00000000000b",
+  "correlation_id": "00000000-0000-400a-8000-00000000000a",
+  "envelope_version": 1,
+  "event_id": "00000000-0000-4009-8000-000000000009",
+  "event_type": "document.normalized",
+  "occurred_at": "2026-12-22T09:30:00Z",
+  "payload": {
+    "input_id": "00000000-0000-4003-8000-000000000003",
+    "output_id": "00000000-0000-4004-8000-000000000004",
+    "run_id": "00000000-0000-4005-8000-000000000005",
+    "stage": "normalization",
+    "version_id": "00000000-0000-4002-8000-000000000002"
+  },
+  "schema_version": 1
+}

@@ -725,3 +725,93 @@ Known limitations:
   version, and under other models, are kept. They are current by the definition
   reconciliation uses.
 - Chunk sets, chunks, and Bronze and Silver objects are never collected.
+
+## 2026-12-22 - M8 event-driven processing
+
+Implemented (ADR-016, `docs/events.md`):
+
+- Versioned event contracts in `ragforge.domain.events`: an envelope with event,
+  causation, correlation, and aggregate IDs, a type, a time, and a payload schema
+  version; nine event types on six topics. Golden files freeze version 1.
+- A transactional outbox. Ingestion, deletion, and every stage write their event in the
+  transaction that commits their result. `OutboxRelay` publishes in order, and one relay
+  is active at a time.
+- One idempotent consumer per stage. It runs the stage through the existing
+  `DocumentPipeline.run_stage` for the document's current version, and records the
+  outcome in `event_deliveries` before the offset is committed.
+- Delayed retries on a topic per consumer, dead letters in PostgreSQL with the original
+  message and the full failure context, and selective replay or discard. An event that
+  keeps cutting its consumer short is dead-lettered as `ConsumerInterrupted`.
+- `ragforge events topics|relay|work|status|dead-letters|replay|discard`, and the
+  `/events/status` and `/events/dead-letters` APIs.
+- Migration 0009: `event_outbox`, `event_deliveries`, `dead_letters`. Its downgrade
+  refuses to drop unpublished events or open dead letters.
+- Four state metrics, two alerts (`RagforgeOutboxNotDraining`,
+  `RagforgeDeadLettersOpen`), a dashboard row, and the event delivery runbook.
+- Redpanda v26.2.8 under the `streaming` Compose profile, pinned by digest and bound to
+  127.0.0.1. CI starts it and runs the broker tests.
+
+Decisions:
+
+- Events are signals. A consumer never applies an event's contents, so order and
+  staleness cannot corrupt the current state, and no version comparison is needed.
+- A stage that ran announces its own output. A consumer that finds its stage already done
+  announces it only when a later stage is still pending. Without the first half, a
+  document returning to an old, partly processed version would stall. Without the second,
+  every event for finished work would echo through the whole chain.
+- An indexing run that finds every point present but had not recorded completion does
+  announce. Otherwise, after a kill between writing the points and committing,
+  `document.indexed` would never be published.
+- Dead letters are rows, not a topic, because they need selection, status, and a lifetime
+  longer than the broker's retention.
+- `RAGFORGE_EVENTS_ENABLED` defaults to false. Without a relay the outbox only grows.
+- The blueprint's `embeddings.requested` topic is omitted. `document.chunked` already
+  makes embedding due.
+
+Verified locally on 2026-12-22:
+
+- Ruff format and check passed, and strict mypy passed on 68 source files.
+- 243 unit tests (33 new) and 112 integration tests (29 new) passed, against
+  PostgreSQL 17, MinIO, Qdrant 1.15.4, and Redpanda v26.2.8.
+- promtool `check rules` and `test rules` passed: 14 alerts, each with a firing and a
+  quiet case. Compose validated with the `observability` and `streaming` profiles.
+- Exit criteria:
+  - *Duplicate and out-of-order events do not corrupt current state.* The events of
+    three versions of one document, a second document, and a deleted one were each
+    delivered three times, in four shuffled orders. The current versions ended complete,
+    the deleted document stayed unprocessed, no stage succeeded twice for one input, and
+    there were no dead letters.
+  - *A killed consumer recovers without lost or duplicated durable outputs.* Real consumer
+    processes on a real broker were killed at two points: before the embedding result
+    committed, and after it committed but before the event's outcome was recorded. A
+    replacement finished every document, with one successful run per stage. A
+    redelivery after the outcome is recorded is covered by the duplicate tests, not by a
+    kill.
+  - *Dead letters retain full failure context and can be selectively replayed.* Covered
+    through the service, the API, and the CLI.
+- Each of these changes, made in a scratch copy, broke the tests meant to catch it: no
+  continuation event, no deduplication, no announcement after a cut-short indexing run,
+  and committing offsets before handling.
+- An end-to-end check ran the real API, a relay, and two worker processes on a separate
+  database. 25 uploads completed. With the broker stopped, 10 more uploads were accepted
+  and waited in the outbox. About 7 s after it restarted, all 10 were complete.
+  `reconcile` then found nothing, and there were no dead letters.
+
+One full run had a failure unrelated to M8. With five test groups running at once, Qdrant
+took 14 s to answer a request, and the stage retried as designed.
+`test_a_failed_stage_resumes_without_repeating_finished_work` expects no such retry. It
+passed alone and in the final run.
+
+Remote CI has not yet run these changes.
+
+Known limitations:
+
+- Consumers use the default chunking configuration and the selected embedding model, as
+  backfills do.
+- A document ingested while events were off has no event and needs `ragforge backfill`.
+- An unreadable message is kept, but can only be discarded.
+- A run cut short by a kill stays `running` until reconciliation marks it abandoned.
+- The relay and the workers expose no `/metrics`, so broker-side consumer lag is not
+  measured. aiokafka logs plain text, not JSON.
+- The Compose broker is one node without authentication. TLS and SASL are not
+  configurable yet.

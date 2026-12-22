@@ -138,11 +138,16 @@ They cover work done by any process (API, CLI, or Dagster):
 | `ragforge_backlog_documents{stage}` | queue depth: current versions ready for a stage but without its output |
 | `ragforge_documents{lifecycle_state}` | documents by state |
 | `ragforge_stored_records{kind}`, `ragforge_storage_bytes{layer}` | storage growth per artifact kind and per layer (bronze, silver, gold, vectors) |
+| `ragforge_outbox_pending`, `ragforge_outbox_oldest_pending_seconds` | due events that no relay has published, and how long the oldest has been due (M8) |
+| `ragforge_event_deliveries{consumer,status}` | remembered event deliveries: `processing`, `retrying`, `processed`, `dead` |
+| `ragforge_dead_letters_open{consumer}` | dead letters waiting for a replay or a discard |
 | `ragforge_state_scrape_success`, `ragforge_state_scrape_duration_seconds` | whether the state queries succeeded, and how long they took |
 
 The `_total` counts come from rows that are never deleted, so they behave as
 counters. `ragforge_stored_records` and `ragforge_storage_bytes` are gauges: they
 fall when garbage collection deletes sets, vectors, and lexical texts.
+`ragforge_event_deliveries` is a gauge too, because finished deliveries expire. The
+event metrics are zero while events are off ([events.md](events.md)).
 The queries run in one read-only transaction with a statement timeout, and their
 results are cached for 5 s. The storage totals, which scan `chunks`, are cached
 for 60 s. When PostgreSQL is unreachable, the collector reports
@@ -158,12 +163,12 @@ every 30 s.
 - **RAGForge / Service:** API traffic, errors, and latency by route; SQL, object
   storage, vector index, and model calls; retrieval.
 - **RAGForge / Pipeline:** throughput and failures by stage, retries,
-  quarantine, backlog, stalled runs, storage growth, embeddings, and
-  reconciliation.
+  quarantine, backlog, stalled runs, storage growth, embeddings,
+  reconciliation, and events.
 
 ## Alerts and runbooks
 
-`infrastructure/prometheus/rules/alerts.yml` defines 12 alerts. Each one links to
+`infrastructure/prometheus/rules/alerts.yml` defines 14 alerts. Each one links to
 a runbook in [runbooks/](runbooks/README.md).
 
 | Runbook | Alerts |
@@ -172,6 +177,7 @@ a runbook in [runbooks/](runbooks/README.md).
 | [High failure rate](runbooks/high-failure-rate.md) | `RagforgeApiHighErrorRatio`, `RagforgePipelineStageFailureRatio`, `RagforgeStageRetryStorm` |
 | [Stalled work](runbooks/stalled-work.md) | `RagforgePipelineRunsStalled`, `RagforgePipelineBacklogNotDraining` |
 | [Quarantine spike](runbooks/quarantine-spike.md) | `RagforgeQuarantineSpike` |
+| [Event delivery](runbooks/event-delivery.md) | `RagforgeOutboxNotDraining`, `RagforgeDeadLettersOpen` |
 
 The recording rules in `rules/recording.yml` define the ratios that both the
 alerts and the dashboards use. API traffic rules leave out `/metrics` and

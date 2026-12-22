@@ -99,6 +99,49 @@ class Settings(BaseSettings):
     evaluation_root: Path | None = Field(
         default=None, description="Directory the evaluation dataset's paths are relative to"
     )
+    events_enabled: bool = Field(
+        default=False,
+        description="Write events to the transactional outbox; set it for every process that "
+        "ingests or processes documents, and run a relay to publish them",
+    )
+    kafka_bootstrap_servers: str = Field(
+        default="localhost:19092", description="Redpanda or Kafka brokers, comma-separated"
+    )
+    events_topic_prefix: str = Field(
+        default="ragforge",
+        pattern=r"^[a-z][a-z0-9_-]{0,47}$",
+        description="Prefix of every topic and consumer group",
+    )
+    events_partitions: int = Field(
+        default=6, ge=1, le=1000, description="Partitions of a topic when it is created"
+    )
+    events_replication_factor: int = Field(default=1, ge=1, le=9)
+    events_max_attempts: int = Field(
+        default=5, ge=1, le=20, description="Deliveries of a transiently failing event"
+    )
+    events_retry_backoff_seconds: float = Field(
+        default=10.0, ge=0, description="Delay before the second delivery; doubles each time"
+    )
+    events_retry_max_seconds: float = Field(default=900.0, ge=0)
+    events_max_interruptions: int = Field(
+        default=3,
+        ge=1,
+        le=100,
+        description="Dead-letter an event whose handling was cut short this many times",
+    )
+    events_max_handling_seconds: int = Field(
+        default=1800,
+        ge=10,
+        description="A consumer handling one event for longer loses its partitions; keep it "
+        "above the longest stage",
+    )
+    events_relay_poll_seconds: float = Field(default=0.5, gt=0, le=60)
+    events_retention_seconds: int = Field(
+        default=14 * 86400,
+        ge=3600,
+        description="Keep published outbox rows and finished deliveries this long; keep it "
+        "above the topics' retention",
+    )
     log_level: Literal["DEBUG", "INFO", "WARNING", "ERROR", "CRITICAL"] = "INFO"
     service_name: str = Field(
         default="ragforge",

@@ -41,6 +41,10 @@ large backfill that legitimately runs for hours.
    `document_sensor` and `daily_documents_schedule`. Check the daemon is running.
    Check whether the stage fails immediately (`uv run ragforge failures --stage <stage>`),
    which makes it high-failure rather than stalled: see [high-failure-rate.md](high-failure-rate.md).
+   If this deployment uses events (`RAGFORGE_EVENTS_ENABLED`), check that
+   `ragforge events relay` and `ragforge events work` are running, and read
+   `uv run ragforge events status`. Unpublished events or dead letters are covered by
+   [event-delivery.md](event-delivery.md).
 5. Which documents wait?
 
    ```powershell
@@ -68,7 +72,9 @@ large backfill that legitimately runs for hours.
   ```
 
 - Backlog without a scheduler: start the Dagster daemon, enable the sensor and schedules, or
-  backfill by hand with the command above.
+  backfill by hand with the command above. With events, start the workers:
+  `uv run ragforge events work`. Documents ingested while events were off have no event and
+  need the backfill.
 
 ## Verify recovery
 

@@ -37,6 +37,14 @@ from ragforge.embeddings.models import EmbedderInfo
 from ragforge.embeddings.service import MAX_PAGE as EMBEDDING_PAGE
 from ragforge.embeddings.service import EmbeddingResult, EmbeddingService
 from ragforge.evaluation.retrieval import RetrievalEvaluator
+from ragforge.events.dead_letters import MAX_LIMIT as DEAD_LETTER_PAGE
+from ragforge.events.dead_letters import (
+    DeadLetter,
+    DeadLetterFilter,
+    DeadLetterQueue,
+    DeadLetterStatus,
+    EventStatus,
+)
 from ragforge.ingestion.service import IngestionResult, IngestionService, upload_uri
 from ragforge.observability import configure_logging, metrics_response
 from ragforge.observability.database import instrument_engine
@@ -131,6 +139,22 @@ class ReconcileRequest(BaseModel):
     )
 
 
+class ReplayRequest(BaseModel):
+    where: DeadLetterFilter = Field(
+        description="Which open dead letters to replay; {} replays every one, up to the limit"
+    )
+    limit: int = Field(default=100, ge=1, le=DEAD_LETTER_PAGE)
+    note: str | None = Field(default=None, max_length=1000)
+
+
+class ReplayResult(BaseModel):
+    replayed: list[UUID]
+
+
+class DiscardRequest(BaseModel):
+    note: str = Field(min_length=1, max_length=1000, description="Why it needs no replay")
+
+
 def create_app(
     service: IngestionService | None = None,
     normalization: NormalizationService | None = None,
@@ -173,6 +197,7 @@ def create_app(
             app.state.lexical,
         )
         app.state.history = RunHistory(ingestion.engine)
+        app.state.dead_letters = DeadLetterQueue(ingestion.engine)
         app.state.reconciler = Reconciler(app.state.services, ingestion.settings)
         if ingestion.settings.state_metrics:
             # Pipeline state derived from PostgreSQL, whichever process did the work (ADR-014).
@@ -254,6 +279,10 @@ def create_app(
     def history_of(request: Request) -> RunHistory:
         history: RunHistory = request.app.state.history
         return history
+
+    def dead_letters_of(request: Request) -> DeadLetterQueue:
+        queue: DeadLetterQueue = request.app.state.dead_letters
+        return queue
 
     def reconciler_of(request: Request) -> Reconciler:
         reconciler: Reconciler = request.app.state.reconciler
@@ -508,6 +537,53 @@ def create_app(
     @app.get("/reconciliation/reports/{run_id}", response_model=ReconciliationReport)
     def reconciliation_report(request: Request, run_id: UUID) -> ReconciliationReport:
         return reconciler_of(request).report(run_id)
+
+    @app.get("/events/status", response_model=EventStatus)
+    def event_status(request: Request) -> EventStatus:
+        return dead_letters_of(request).status()
+
+    @app.get("/events/dead-letters", response_model=list[DeadLetter])
+    def dead_letters(
+        request: Request,
+        status: DeadLetterStatus | None = "open",
+        consumer: Annotated[str | None, Query(max_length=64)] = None,
+        event_type: Annotated[str | None, Query(max_length=64)] = None,
+        error_type: Annotated[str | None, Query(max_length=128)] = None,
+        document_id: UUID | None = None,
+        correlation_id: UUID | None = None,
+        limit: Annotated[int, Query(ge=1, le=DEAD_LETTER_PAGE)] = 100,
+    ) -> list[DeadLetter]:
+        """Events a consumer gave up on, with their failure context, oldest first."""
+
+        where = DeadLetterFilter(
+            consumer=consumer,
+            event_type=event_type,
+            error_type=error_type,
+            document_id=document_id,
+            correlation_id=correlation_id,
+        )
+        return dead_letters_of(request).list(where, status, limit)
+
+    @app.post("/events/dead-letters/replay", response_model=ReplayResult)
+    def replay_dead_letters(request: Request, body: ReplayRequest) -> ReplayResult:
+        """Replay matching open dead letters to the consumer that failed each one."""
+
+        replayed = dead_letters_of(request).replay_matching(body.where, body.limit, body.note)
+        return ReplayResult(replayed=list(replayed))
+
+    @app.get("/events/dead-letters/{dead_letter_id}", response_model=DeadLetter)
+    def dead_letter(request: Request, dead_letter_id: UUID) -> DeadLetter:
+        return dead_letters_of(request).get(dead_letter_id)
+
+    @app.post("/events/dead-letters/{dead_letter_id}/replay", response_model=DeadLetter)
+    def replay_dead_letter(request: Request, dead_letter_id: UUID) -> DeadLetter:
+        return dead_letters_of(request).replay(dead_letter_id)
+
+    @app.post("/events/dead-letters/{dead_letter_id}/discard", response_model=DeadLetter)
+    def discard_dead_letter(
+        request: Request, dead_letter_id: UUID, body: DiscardRequest
+    ) -> DeadLetter:
+        return dead_letters_of(request).discard(dead_letter_id, body.note)
 
     @app.get("/health")
     def health(request: Request) -> dict[str, str]:

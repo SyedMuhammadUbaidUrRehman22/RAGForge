@@ -10,6 +10,7 @@ at one of these files.
 | [high-failure-rate.md](high-failure-rate.md) | `RagforgeApiHighErrorRatio`, `RagforgePipelineStageFailureRatio`, `RagforgeStageRetryStorm` | Why are requests or pipeline runs failing? |
 | [stalled-work.md](stalled-work.md) | `RagforgePipelineRunsStalled`, `RagforgePipelineBacklogNotDraining` | Why is work not finishing, or not starting? |
 | [quarantine-spike.md](quarantine-spike.md) | `RagforgeQuarantineSpike` | Why are documents suddenly being rejected? |
+| [event-delivery.md](event-delivery.md) | `RagforgeOutboxNotDraining`, `RagforgeDeadLettersOpen` | Why are events not published, or given up on? |
 
 ## Where to look
 

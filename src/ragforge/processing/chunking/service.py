@@ -45,6 +45,7 @@ from ragforge.processing.normalization import Rejection
 from ragforge.processing.stage import (
     Checkpoint,
     Outcome,
+    announcement,
     checkpoint_state,
     run_stage,
     succeed,
@@ -276,6 +277,9 @@ class ChunkingService:
             with self.engine.begin() as connection:
                 succeed(connection, run, attempt, started, prior, byte_count=0)
             return prior
+        announce = announcement(
+            self.settings, plan.source.version_id, plan.chunk_set_id, plan.quarantine_id
+        )
         document = self._read_input(plan.source)
         result = chunk_document(document, plan.chunker, self.tokenizer, plan.parameters, self.rules)
         if isinstance(result, Rejection):
@@ -283,7 +287,13 @@ class ChunkingService:
                 self._register_configuration(connection, plan)
                 inserted = self._quarantine(connection, plan, run, result)
                 succeed(
-                    connection, run, attempt, started, "quarantined", plan.source.artifact_bytes
+                    connection,
+                    run,
+                    attempt,
+                    started,
+                    "quarantined",
+                    plan.source.artifact_bytes,
+                    announce,
                 )
             if inserted:
                 record_quarantine(STAGE, [violation.rule for violation in result.violations])
@@ -298,7 +308,9 @@ class ChunkingService:
             if not self._exists(connection, plan.chunk_set_id):
                 self._store(connection, plan, run, result)
                 outcome = "created"
-            succeed(connection, run, attempt, started, outcome, plan.source.artifact_bytes)
+            succeed(
+                connection, run, attempt, started, outcome, plan.source.artifact_bytes, announce
+            )
         if outcome == "created":
             record_chunks(plan.chunker.chunker_version, len(result.chunks))
         return outcome

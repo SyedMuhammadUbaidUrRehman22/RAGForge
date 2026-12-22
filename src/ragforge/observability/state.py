@@ -47,6 +47,14 @@ Stored records (`ragforge_stored_records{kind}`)
     `chunk_sets`, `chunks`, `embedding_sets`, `vectors` (embedding_vectors),
     `lexical_index_sets`, `retrieval_runs`, `evaluation_runs`.
 
+Events (all zero unless `RAGFORGE_EVENTS_ENABLED`)
+    `ragforge_outbox_pending` counts due events no relay has published, and
+    `ragforge_outbox_oldest_pending_seconds` is how long the oldest has been due.
+    `ragforge_event_deliveries{consumer,status}` counts remembered deliveries. It is a
+    gauge, because the relay deletes finished ones after `events_retention_seconds`.
+    `ragforge_dead_letters_open{consumer}` counts dead letters awaiting a decision. A
+    consumer's queue is its stage's backlog, whichever path will drain it.
+
 Storage bytes (`ragforge_storage_bytes{layer}`)
     `bronze` is the sum of `document_versions.size_bytes` (original bytes; versions
     recorded before migration 0002 have no size), `silver` the sum of
@@ -91,6 +99,7 @@ KNOWN_STAGES = (
 )
 """Stages whose series are always exposed (as zero) so counters exist before first use."""
 BACKLOG_STAGES = ("normalization", "chunking", "lexical_indexing", "embedding", "indexing")
+DELIVERY_STATUSES = ("processing", "retrying", "processed", "dead")
 RUN_STATUSES = ("succeeded", "failed")
 LIFECYCLE_STATES = ("active", "deleted")
 RECORD_KINDS = (
@@ -122,6 +131,10 @@ STATE_METRICS: tuple[str, ...] = (
     "ragforge_stored_records",
     "ragforge_storage_bytes",
     "ragforge_backlog_documents",
+    "ragforge_outbox_pending",
+    "ragforge_outbox_oldest_pending_seconds",
+    "ragforge_event_deliveries",
+    "ragforge_dead_letters_open",
 )
 """Every sample name the collector can expose, exactly as exposed."""
 
@@ -218,6 +231,12 @@ SELECT
     count(*) FILTER (WHERE embedding_set_id IS NOT NULL AND NOT vector_indexed) AS indexing
 FROM per_document
 """
+_OUTBOX = """
+SELECT count(*), COALESCE(EXTRACT(EPOCH FROM now() - min(available_at)), 0)
+FROM event_outbox WHERE published_at IS NULL AND available_at <= now()
+"""
+_DELIVERIES = "SELECT consumer, status, count(*) FROM event_deliveries GROUP BY 1, 2"
+_DEAD_LETTERS = "SELECT consumer, count(*) FROM dead_letters WHERE status = 'open' GROUP BY 1"
 _STORAGE = """
 SELECT 'versions' AS kind, count(*) AS records, COALESCE(sum(size_bytes), 0) AS bytes
 FROM document_versions
@@ -265,6 +284,10 @@ class _Operations:
     quarantine: Mapping[str, int] = field(default_factory=dict)
     documents: Mapping[str, int] = field(default_factory=dict)
     backlog: Mapping[str, int] = field(default_factory=dict)
+    outbox_pending: int = 0
+    outbox_oldest: float = 0.0
+    deliveries: Mapping[tuple[str, str], int] = field(default_factory=dict)
+    dead_letters: Mapping[str, int] = field(default_factory=dict)
 
 
 @dataclass(frozen=True)
@@ -480,6 +503,7 @@ class StateCollector(Collector):
             stage, status = str(row[0]), str(row[1])
             attempts[(stage, status)] = _int(row[2])
             _add(retries, stage, _int(row[3]))
+        pending, oldest_pending = connection.execute(text(_OUTBOX)).one()
         return _Operations(
             runs=runs,
             running=running,
@@ -494,6 +518,15 @@ class StateCollector(Collector):
             quarantine={str(row[0]): _int(row[1]) for row in connection.execute(text(_QUARANTINE))},
             documents={str(row[0]): _int(row[1]) for row in connection.execute(text(_DOCUMENTS))},
             backlog=self._load_backlog(connection),
+            outbox_pending=_int(pending),
+            outbox_oldest=_float(oldest_pending),
+            deliveries={
+                (str(row[0]), str(row[1])): _int(row[2])
+                for row in connection.execute(text(_DELIVERIES))
+            },
+            dead_letters={
+                str(row[0]): _int(row[1]) for row in connection.execute(text(_DEAD_LETTERS))
+            },
         )
 
     def _load_backlog(self, connection: Connection) -> dict[str, int]:
@@ -585,6 +618,18 @@ def _families() -> dict[str, Family]:
             "Active documents ready for a stage without a finished output",
             labels=stage,
         ),
+        GaugeMetricFamily("ragforge_outbox_pending", "Due events not yet published"),
+        GaugeMetricFamily(
+            "ragforge_outbox_oldest_pending_seconds", "How long the oldest due event has waited"
+        ),
+        GaugeMetricFamily(
+            "ragforge_event_deliveries",
+            "Remembered event deliveries",
+            labels=["consumer", "status"],
+        ),
+        GaugeMetricFamily(
+            "ragforge_dead_letters_open", "Dead letters awaiting a decision", labels=["consumer"]
+        ),
     ]
     return {family.name: family for family in families}
 
@@ -635,6 +680,17 @@ def _samples(operations: _Operations, storage: _Storage) -> list[Family]:
     for stage in BACKLOG_STAGES:
         if stage in operations.backlog:
             families["ragforge_backlog_documents"].add_metric([stage], operations.backlog[stage])
+    families["ragforge_outbox_pending"].add_metric([], operations.outbox_pending)
+    families["ragforge_outbox_oldest_pending_seconds"].add_metric([], operations.outbox_oldest)
+    # A consumer is named after its stage, and the stages with a backlog have one each.
+    for consumer in sorted({*BACKLOG_STAGES, *operations.dead_letters}):
+        for status in DELIVERY_STATUSES:
+            families["ragforge_event_deliveries"].add_metric(
+                [consumer, status], operations.deliveries.get((consumer, status), 0)
+            )
+        families["ragforge_dead_letters_open"].add_metric(
+            [consumer], operations.dead_letters.get(consumer, 0)
+        )
     del (
         families["ragforge_state_scrape_success"],
         families["ragforge_state_scrape_duration_seconds"],

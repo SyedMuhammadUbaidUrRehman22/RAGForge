@@ -111,6 +111,9 @@ time earlier than one already seen. The cursor therefore re-reads
 `RAGFORGE_SENSOR_LOOKBACK_SECONDS` (300) behind its watermark and remembers the
 change keys inside that window, so each change is handled once.
 
+Event consumers (M8) are an alternative trigger for new documents. The two are safe
+together, but one is enough: see [events.md](events.md).
+
 **Schedules.** Every schedule and the sensor start stopped. Enable them in the
 Dagster UI.
 

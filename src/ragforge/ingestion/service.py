@@ -19,7 +19,9 @@ from structlog.contextvars import bound_contextvars
 from ragforge.config import Settings
 from ragforge.domain.contracts import Document, DocumentVersion
 from ragforge.domain.errors import ConflictError, NotFoundError
+from ragforge.domain.events import DocumentDeletedV1, DocumentIngestedV1, EventType
 from ragforge.domain.identity import document_id, version_id
+from ragforge.events.outbox import emit
 from ragforge.observability import record_stage
 from ragforge.observability.tracing import correlation_scope, current_correlation, span
 from ragforge.storage import runs
@@ -215,6 +217,15 @@ class IngestionService:
                                     "size": size,
                                 },
                             )
+                        # Holding the document lock, so no other ingest or delete intervenes.
+                        changed = connection.scalar(
+                            text(
+                                "SELECT current_version_id IS DISTINCT FROM :version "
+                                "OR lifecycle_state <> 'active' FROM documents "
+                                "WHERE document_id=:id"
+                            ),
+                            {"version": version, "id": document},
+                        )
                         connection.execute(
                             text(
                                 "UPDATE documents SET current_version_id=:version, "
@@ -225,6 +236,21 @@ class IngestionService:
                         self._finish(
                             connection, run, attempt, size, perf_counter() - started, outcome
                         )
+                        if changed and self.settings.events_enabled:
+                            emit(
+                                connection,
+                                EventType.DOCUMENT_INGESTED,
+                                DocumentIngestedV1(
+                                    version_id=version,
+                                    content_sha256=sha,
+                                    mime_type=mime,
+                                    source=source,
+                                    source_uri=source_uri,
+                                ),
+                                source_id=run,
+                                document_id=document,
+                                correlation_id=correlation,
+                            )
                 result = IngestionResult(
                     document_id=document,
                     version_id=version,
@@ -325,6 +351,10 @@ class IngestionService:
     def delete_document(self, document: UUID) -> Document:
         with self.engine.begin() as connection:
             self._lock(connection, document)
+            was_active = connection.scalar(
+                text("SELECT lifecycle_state = 'active' FROM documents WHERE document_id=:id"),
+                {"id": document},
+            )
             row = (
                 connection.execute(
                     text(
@@ -338,6 +368,15 @@ class IngestionService:
             )
             if row is None:
                 raise NotFoundError("Document", document)
+            if was_active and self.settings.events_enabled:
+                emit(
+                    connection,
+                    EventType.DOCUMENT_DELETED,
+                    DocumentDeletedV1(version_id=row["current_version_id"]),
+                    source_id=uuid4(),
+                    document_id=document,
+                    correlation_id=current_correlation() or uuid4(),
+                )
             return Document.model_validate(dict(row))
 
     def restore_object(self, version: UUID) -> bool:

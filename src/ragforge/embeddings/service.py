@@ -50,8 +50,10 @@ from ragforge.processing.chunking import chunks_digest
 from ragforge.processing.chunking.service import CHUNK_COLUMNS
 from ragforge.processing.normalization import Rejection
 from ragforge.processing.stage import (
+    Announcement,
     Checkpoint,
     Outcome,
+    announcement,
     checkpoint_state,
     run_stage,
     succeed,
@@ -324,10 +326,15 @@ class EmbeddingService:
                     stored = self._stored_digests(connection, plan, chunks)
                 self._store(connection, plan, run, chunks, inserted + restored, stored)
                 outcome = "created"
-            succeed(connection, run, attempt, started, outcome, byte_count)
+            succeed(connection, run, attempt, started, outcome, byte_count, self._announce(plan))
         if outcome == "created":
             record_embeddings(plan.model.model, inserted, len(chunks) - inserted)
         return outcome
+
+    def _announce(self, plan: _Plan) -> Announcement | None:
+        return announcement(
+            self.settings, plan.source.version_id, plan.embedding_set_id, plan.quarantine_id
+        )
 
     def _reject(
         self,
@@ -342,7 +349,9 @@ class EmbeddingService:
         with self.engine.begin() as connection:
             self._register(connection, plan)
             inserted = self._quarantine(connection, plan, run, rejection)
-            succeed(connection, run, attempt, started, "quarantined", byte_count)
+            succeed(
+                connection, run, attempt, started, "quarantined", byte_count, self._announce(plan)
+            )
         if inserted:
             record_quarantine(STAGE, [violation.rule for violation in rejection.violations])
         return "quarantined"

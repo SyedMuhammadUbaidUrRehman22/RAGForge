@@ -21,7 +21,15 @@ from sqlalchemy.exc import OperationalError
 from structlog.contextvars import bound_contextvars
 from urllib3.exceptions import HTTPError
 
+from ragforge.config import Settings
 from ragforge.domain.errors import ArtifactIntegrityError, ConflictError
+from ragforge.domain.events import (
+    COMPLETED_EVENTS,
+    DocumentQuarantinedV1,
+    EventType,
+    StageCompletedV1,
+)
+from ragforge.events.outbox import emit
 from ragforge.observability import record_retry, record_stage
 from ragforge.observability.tracing import correlation_scope, current_correlation, span
 from ragforge.storage import runs
@@ -69,6 +77,32 @@ def checkpoint_state(prior: Outcome | None) -> CheckpointState:
     if prior is None:
         return "pending"
     return "quarantined" if prior == "quarantined" else "done"
+
+
+@dataclass(frozen=True)
+class Announcement:
+    """What a finished run tells other services through the outbox."""
+
+    version_id: UUID
+    output_id: UUID
+    quarantine_id: UUID | None = None
+    completes: bool = False
+    """Announce even an `unchanged` run, because it is the one that recorded completion."""
+
+
+def announcement(
+    settings: Settings,
+    version: UUID,
+    output: UUID,
+    quarantine: UUID | None = None,
+    *,
+    completes: bool = False,
+) -> Announcement | None:
+    """The run's announcement, or None when this deployment publishes no events."""
+
+    if not settings.events_enabled:
+        return None
+    return Announcement(version, output, quarantine, completes)
 
 
 def is_transient(error: BaseException) -> bool:
@@ -186,8 +220,13 @@ def succeed(
     started: float,
     outcome: Outcome,
     byte_count: int,
+    announce: Announcement | None = None,
 ) -> None:
-    """Close a successful attempt and its run, inside the stage's own transaction."""
+    """Close a successful attempt and its run, inside the stage's own transaction.
+
+    New output, or a rejection, is announced through the outbox in that transaction too.
+    An `unchanged` run found its output already recorded, and so already announced.
+    """
 
     runs.finish_attempt(
         connection,
@@ -196,7 +235,47 @@ def succeed(
         duration_seconds=perf_counter() - started,
         byte_count=byte_count,
     )
-    runs.finish_run(connection, run, "succeeded")
+    finished = runs.finish_run(connection, run, "succeeded")
+    if announce is not None and (outcome != "unchanged" or announce.completes):
+        _announce(connection, run, finished, outcome, announce)
+
+
+def _announce(
+    connection: Connection,
+    run: UUID,
+    finished: runs.FinishedRun,
+    outcome: Outcome,
+    announce: Announcement,
+) -> None:
+    assert finished.stage and finished.document_id and finished.input_id
+    body: StageCompletedV1 | DocumentQuarantinedV1
+    if outcome == "quarantined":
+        assert announce.quarantine_id is not None
+        event_type = EventType.DOCUMENT_QUARANTINED
+        body = DocumentQuarantinedV1(
+            stage=finished.stage,
+            version_id=announce.version_id,
+            input_id=finished.input_id,
+            quarantine_id=announce.quarantine_id,
+            run_id=run,
+        )
+    else:
+        event_type = COMPLETED_EVENTS[finished.stage]
+        body = StageCompletedV1(
+            stage=finished.stage,
+            version_id=announce.version_id,
+            input_id=finished.input_id,
+            output_id=announce.output_id,
+            run_id=run,
+        )
+    emit(
+        connection,
+        event_type,
+        body,
+        source_id=run,
+        document_id=finished.document_id,
+        correlation_id=finished.correlation_id,
+    )
 
 
 def _record_failure(

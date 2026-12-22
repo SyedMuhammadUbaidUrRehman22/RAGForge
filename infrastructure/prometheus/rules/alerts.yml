@@ -167,3 +167,30 @@ groups:
           summary: "Quarantine spike in {{ $labels.stage }}"
           description: "{{ $value | printf \"%.0f\" }} records were quarantined at {{ $labels.stage }} in the last 30 minutes."
           runbook_url: https://github.com/SyedMuhammadUbaidUrRehman22/RAGForge/blob/main/docs/runbooks/quarantine-spike.md
+
+  - name: ragforge-events
+    rules:
+      - alert: RagforgeOutboxNotDraining
+        # The oldest due event has waited over 5 minutes. A running relay polls every half
+        # second, so none is running, or it cannot reach the broker. Retries whose delay has
+        # not passed are not due. A deployment with events off writes no rows and stays quiet.
+        expr: ragforge_outbox_oldest_pending_seconds > 300
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: Events are not being published
+          description: "The oldest unpublished event has waited {{ $value | humanizeDuration }}."
+          runbook_url: https://github.com/SyedMuhammadUbaidUrRehman22/RAGForge/blob/main/docs/runbooks/event-delivery.md
+
+      - alert: RagforgeDeadLettersOpen
+        # Any open dead letter: a document stopped part-way and nothing will resume it
+        # until someone replays or discards the event.
+        expr: ragforge_dead_letters_open > 0
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Consumer {{ $labels.consumer }} has dead letters"
+          description: "{{ $value | printf \"%.0f\" }} events of {{ $labels.consumer }} await replay or discard."
+          runbook_url: https://github.com/SyedMuhammadUbaidUrRehman22/RAGForge/blob/main/docs/runbooks/event-delivery.md

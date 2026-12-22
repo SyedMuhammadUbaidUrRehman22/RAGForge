@@ -113,3 +113,8 @@ ignore_missing_imports = true
 # These instrumentation packages of the `observability` extra ship no type information.
 module = ["opentelemetry.instrumentation.fastapi", "opentelemetry.instrumentation.sqlalchemy"]
 ignore_missing_imports = true
+
+[[tool.mypy.overrides]]
+# aiokafka (the `streaming` extra) ships no type information.
+module = ["aiokafka.*"]
+ignore_missing_imports = true

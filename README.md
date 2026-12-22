@@ -20,10 +20,11 @@ See [RAGForge_Blueprint.md](RAGForge_Blueprint.md) for the project blueprint and
 | M5 | BM25, vector, hybrid retrieval, reranking, and retrieval evaluation | Done |
 | M6 | Dagster orchestration, resumable backfills, run history, and reconciliation | Done |
 | M7 | Traces, metrics, dashboards, alerts, and runbooks | Done |
+| M8 | Event-driven processing: outbox, idempotent consumers, retries, and dead letters | Done |
 
-On 2026-12-20, Ruff and strict mypy (61 source files) passed, along with 207 unit
-tests and 78 integration tests run locally against PostgreSQL 17, MinIO, and
-Qdrant 1.15.4. promtool and amtool validated the M7 rules and configuration.
+On 2026-12-22, Ruff and strict mypy (68 source files) passed, along with 243 unit
+tests and 112 integration tests run locally against PostgreSQL 17, MinIO, Qdrant
+1.15.4, and Redpanda v26.2.8. promtool validated the alert rules.
 [DEVELOPMENT_LOG.md](DEVELOPMENT_LOG.md) records what each milestone was verified against.
 
 ## Development environment
@@ -31,7 +32,7 @@ Qdrant 1.15.4. promtool and amtool validated the M7 rules and configuration.
 The repository uses Python 3.12, uv, Docker Compose, PostgreSQL, MinIO, and
 Qdrant. The `documents` extra provides the M2 parsers; the `orchestration` extra
 provides Dagster (M6); the `observability` extra provides OTLP trace export and
-SQL statement spans (M7).
+SQL statement spans (M7); the `streaming` extra provides the Kafka client (M8).
 
 ## Clean checkout
 
@@ -39,7 +40,7 @@ From PowerShell:
 
 ```powershell
 Copy-Item .env.example .env
-uv sync --extra dev --extra documents --extra orchestration --extra observability --locked
+uv sync --extra dev --extra documents --extra orchestration --extra observability --extra streaming --locked
 docker compose up -d --wait
 uv run alembic upgrade head
 uv run ruff format --check src tests migrations
@@ -51,6 +52,10 @@ $env:RAGFORGE_TEST_MINIO_ENDPOINT = "localhost:9000"
 $env:RAGFORGE_TEST_QDRANT_URL = "http://localhost:6333"
 uv run pytest tests/integration
 ```
+
+Two integration tests also need Redpanda, and are skipped without it. Start it with
+`docker compose --profile streaming up -d --wait`, and set
+`$env:RAGFORGE_TEST_KAFKA_BOOTSTRAP = "localhost:19092"`.
 
 The migration command is safe to run again after the database reaches the
 current revision. Stop local services with `docker compose down`; named volumes
@@ -67,7 +72,7 @@ Install or restore the development dependency group with the project-local uv
 binary:
 
 ```powershell
-.\.tools\uv\uv.exe sync --extra dev --extra documents --extra orchestration --extra observability --locked
+.\.tools\uv\uv.exe sync --extra dev --extra documents --extra orchestration --extra observability --extra streaming --locked
 ```
 
 Use `uv.lock` for reproducible development and CI installations. See
@@ -234,7 +239,7 @@ quarantine volume, backlog, stalled runs, and storage growth. That state
 includes work done by Dagster and the CLI.
 
 Grafana (http://localhost:3001) has two provisioned dashboards. Prometheus has
-12 alert rules, each linked to a runbook in [docs/runbooks](docs/runbooks/README.md).
+14 alert rules, each linked to a runbook in [docs/runbooks](docs/runbooks/README.md).
 Test the rules with promtool:
 
 ```powershell
@@ -243,3 +248,45 @@ docker run --rm -v "${PWD}/infrastructure/prometheus:/etc/prometheus:ro" --entry
 
 See [docs/observability.md](docs/observability.md) and
 [ADR-014](docs/adrs/014-correlated-telemetry.md).
+
+## M8 event-driven processing
+
+Let documents flow through every stage as they arrive, without a command or a
+schedule. This is optional, and off by default:
+
+```powershell
+docker compose --profile streaming up -d --wait
+$env:RAGFORGE_EVENTS_ENABLED = "true"
+uv run ragforge events relay
+```
+
+In a second terminal:
+
+```powershell
+$env:RAGFORGE_EVENTS_ENABLED = "true"
+uv run ragforge events work
+```
+
+In a third:
+
+```powershell
+$env:RAGFORGE_EVENTS_ENABLED = "true"
+uv run ragforge ingest .\README.md
+uv run ragforge status <document-uuid>
+uv run ragforge events status
+```
+
+Each stage commits its event in the same transaction as its result, and a relay
+publishes it to Redpanda. One consumer group per stage runs the same checkpointed
+services as the batch path, always for the document's current version. Duplicate and
+out-of-order events change nothing, and a killed consumer resumes without lost or
+duplicated output. Transient failures are retried with backoff. Events that keep
+failing become dead letters with their full failure context:
+
+```powershell
+uv run ragforge events dead-letters
+uv run ragforge events replay --consumer embedding
+```
+
+See [docs/events.md](docs/events.md) and
+[ADR-016](docs/adrs/016-transactional-outbox.md).

@@ -107,3 +107,17 @@ Run subjects for each stage:
 | lexical_indexing, embedding | `chunk_set` | `chunk_set_id` |
 | indexing | `embedding_set` | `embedding_set_id` |
 | reconciliation | `corpus` | the checks run, comma-separated |
+
+## Version-one changes in M8
+
+Events are contracts too. `EventEnvelope` and the version-one payloads
+`DocumentIngestedV1`, `DocumentDeletedV1`, `StageCompletedV1`,
+`DocumentQuarantinedV1`, and `EventDeadLetteredV1` are in `ragforge.domain.events`.
+They version differently from the contracts above, because old messages stay in
+topics and in `dead_letters`: `envelope_version` covers the envelope, and
+`schema_version` covers the payload of one event type. Within a version, fields are only
+added, and readers ignore unknown fields. Golden files in `tests/fixtures/events/`
+freeze each published version. See [events.md](events.md).
+
+`DeadLetter`, `DeadLetterFilter`, and `EventStatus` describe operations, so they live in
+`ragforge.events.dead_letters`.

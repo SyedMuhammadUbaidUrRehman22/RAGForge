@@ -22,7 +22,7 @@ from ragforge.domain.errors import ArtifactIntegrityError, ConflictError, NotFou
 from ragforge.domain.identity import lineage_edge_id
 from ragforge.embeddings import vectors
 from ragforge.observability import observe_vector, record_points
-from ragforge.processing.stage import Checkpoint, Outcome, run_stage, succeed
+from ragforge.processing.stage import Checkpoint, Outcome, announcement, run_stage, succeed
 from ragforge.storage import qdrant
 from ragforge.storage.database import make_engine
 from ragforge.storage.runs import RunSubject
@@ -211,11 +211,12 @@ class IndexingService:
                 )
             outcome = "created"
         with self.engine.begin() as connection:
-            connection.execute(
+            recorded = connection.execute(
                 text(
                     "INSERT INTO lineage_edges (edge_id, parent_type, parent_id, child_type, "
                     "child_id, transformation) VALUES (:id, 'embedding_set', :parent, "
-                    "'vector_collection', :child, :transformation) ON CONFLICT DO NOTHING"
+                    "'vector_collection', :child, :transformation) ON CONFLICT DO NOTHING "
+                    "RETURNING edge_id"
                 ),
                 {
                     "id": _collection_edge(plan),
@@ -223,8 +224,22 @@ class IndexingService:
                     "child": plan.collection,
                     "transformation": TRANSFORMATION,
                 },
+            ).first()
+            succeed(
+                connection,
+                run,
+                attempt,
+                started,
+                outcome,
+                written * plan.dimension * 4,
+                # An interrupted run may have written the points without recording the edge.
+                announcement(
+                    self.settings,
+                    plan.version_id,
+                    plan.embedding_set_id,
+                    completes=recorded is not None,
+                ),
             )
-            succeed(connection, run, attempt, started, outcome, written * plan.dimension * 4)
         if written:
             record_points(plan.model, written)
         return outcome

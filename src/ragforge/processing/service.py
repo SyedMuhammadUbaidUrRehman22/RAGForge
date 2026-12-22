@@ -31,6 +31,7 @@ from ragforge.processing.parsers import Parser, ParserInfo, ParserRegistry, defa
 from ragforge.processing.stage import (
     Checkpoint,
     Outcome,
+    announcement,
     checkpoint_state,
     run_stage,
     succeed,
@@ -231,6 +232,9 @@ class NormalizationService:
                 succeed(connection, run, attempt, started, prior, byte_count=0)
             return prior
         target = plan.target
+        announce = announcement(
+            self.settings, target.provenance.version_id, plan.normalization_id, plan.quarantine_id
+        )
         data = read_verified(
             self.objects, target.storage_uri, target.provenance.content_sha256, target.size_bytes
         )
@@ -238,7 +242,7 @@ class NormalizationService:
         if isinstance(result, Rejection):
             with self.engine.begin() as connection:
                 inserted = self._quarantine(connection, plan, run, result)
-                succeed(connection, run, attempt, started, "quarantined", len(data))
+                succeed(connection, run, attempt, started, "quarantined", len(data), announce)
             if inserted:
                 record_quarantine(STAGE, [violation.rule for violation in result.violations])
             logger.warning(
@@ -255,7 +259,7 @@ class NormalizationService:
             if not self._exists(connection, plan.normalization_id):
                 self._store(connection, plan, run, result, artifact)
                 outcome = "created"
-            succeed(connection, run, attempt, started, outcome, len(data))
+            succeed(connection, run, attempt, started, outcome, len(data), announce)
         return outcome
 
     def _prior_outcome(self, plan: _Plan) -> Outcome | None:

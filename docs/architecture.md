@@ -10,6 +10,7 @@ flowchart LR
     RAGForge --> PostgreSQL
     RAGForge --> MinIO
     RAGForge --> Qdrant
+    RAGForge -->|optional| Redpanda
 ```
 
 ## Containers
@@ -18,9 +19,13 @@ flowchart LR
 flowchart LR
     Dagster[Dagster assets, sensor, schedules] --> Pipeline[Checkpointed document pipeline]
     CLI[CLI and local API] --> Pipeline
+    Workers[Event consumers, one group per stage] --> Pipeline
     Pipeline --> PG[(PostgreSQL control plane)]
     Pipeline --> Object[(MinIO immutable artifacts)]
     Pipeline --> Vector[(Qdrant rebuildable index)]
+    PG -->|outbox| Relay[Relay]
+    Relay --> Redpanda[(Redpanda topics)]
+    Redpanda --> Workers
     Pipeline --> Telemetry[Structured logs, traces, and metrics]
     Telemetry -->|OTLP| Jaeger[(Jaeger traces)]
     Prometheus[Prometheus and alert rules] -->|scrape /metrics| CLI
@@ -36,7 +41,8 @@ PostgreSQL owns lifecycle and lineage metadata. MinIO owns immutable bytes and
 derived artifacts. Qdrant is an index that can be rebuilt from authoritative
 state. Stage calls stay synchronous. Dagster (M6) is an adapter over the same
 Dagster-free pipeline the CLI and API call, and reconciliation repairs derived
-state from authoritative state (ADR-013). Events come later.
+state from authoritative state (ADR-013). Event consumers (M8) are a second adapter
+over that pipeline. They are optional, and off by default (ADR-016).
 
 A correlation ID is also the trace ID, so one ID names one trace across the API,
 the CLI, and Dagster steps. The API's `/metrics` adds pipeline state read from
@@ -99,3 +105,15 @@ stage run records its subject (stage, input, document) in `pipeline_runs`, which
 is the failure history the API serves. Reconciliation compares PostgreSQL with
 MinIO, the lexical index, and Qdrant, and repairs drift by rebuilding derived
 state. See [orchestration.md](orchestration.md).
+
+## Event-driven processing
+
+With `RAGFORGE_EVENTS_ENABLED`, ingestion and every stage write an event to
+`event_outbox` in the transaction that records their result. A relay publishes the
+outbox to Redpanda at least once. Each stage has a consumer group, which runs the
+stage for the document's current version and records the outcome in
+`event_deliveries` before it commits the offset. Duplicate, stale, and reordered
+events therefore change nothing. Transient failures are retried on a topic of that
+consumer, and events it gives up on are kept in `dead_letters` for selective replay.
+PostgreSQL stays the only source of truth: losing the broker's data loses no
+document, and a backfill finishes the work. See [events.md](events.md).

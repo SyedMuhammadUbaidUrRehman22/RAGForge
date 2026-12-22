@@ -39,6 +39,8 @@ from ragforge.retrieval.service import RetrievalRequest, RetrievalService
 from ragforge.storage.database import make_engine
 
 app = typer.Typer(help="RAGForge data infrastructure commands.")
+events_app = typer.Typer(help="Event-driven processing: relay, consumers, and dead letters.")
+app.add_typer(events_app, name="events")
 logger = structlog.get_logger()
 
 
@@ -625,6 +627,212 @@ def benchmark_chunking(
         f"overlap={parameters.overlap}"
     )
     typer.echo(format_reports(reports))
+
+
+def _require_streaming() -> None:
+    from importlib.util import find_spec
+
+    if find_spec("aiokafka") is None:
+        typer.echo("error: this command needs the streaming extra (aiokafka)", err=True)
+        raise typer.Exit(2)
+
+
+@events_app.command("topics")
+def create_topics() -> None:
+    """Create missing topics and print every topic. The relay and consumers do this too."""
+
+    _require_streaming()
+    import asyncio
+
+    from ragforge.events.broker import all_topics, ensure_topics, topic_name
+
+    settings = get_settings()
+    configure_logging(settings.log_level)
+    created = set(asyncio.run(ensure_topics(settings)))
+    for topic in all_topics():
+        name = topic_name(settings, topic)
+        typer.echo(f"{name}  {'created' if name in created else 'exists'}")
+
+
+@events_app.command("relay")
+def relay_events() -> None:
+    """Publish the outbox until interrupted. Several may run; one publishes at a time."""
+
+    _require_streaming()
+    from ragforge.events.broker import run_relay, serve
+
+    settings = get_settings()
+    configure_logging(settings.log_level)
+    if not settings.events_enabled:
+        typer.echo("warning: RAGFORGE_EVENTS_ENABLED is false; nothing new is written", err=True)
+    engine = make_engine(settings, instrument=False)
+    try:
+        serve(lambda stop: run_relay(engine, settings, stop))
+    finally:
+        engine.dispose()
+
+
+@events_app.command("work")
+def consume_events(
+    stage: Annotated[
+        list[str] | None,
+        typer.Option(
+            help="normalization, chunking, lexical_indexing, embedding, indexing "
+            "(repeatable; default all)"
+        ),
+    ] = None,
+) -> None:
+    """Run stage consumers until interrupted, finishing the events in progress.
+
+    Run more processes to scale: consumers of a stage share its topic's partitions.
+    """
+
+    _require_streaming()
+    from ragforge.events.broker import run_workers, serve
+    from ragforge.events.consumer import CONSUMERS, EventProcessor
+    from ragforge.orchestration.pipeline import Services
+
+    unknown = set(stage or ()) - set(CONSUMERS)
+    if unknown:
+        typer.echo(f"error: unknown stages {', '.join(sorted(unknown))}", err=True)
+        raise typer.Exit(2)
+    settings = get_settings()
+    # No command-wide trace: each event is handled in the trace of its own correlation ID.
+    configure_logging(settings.log_level)
+    configure_tracing(settings)
+    services = Services.from_settings(settings)
+    try:
+        processors = [
+            EventProcessor(services, settings, consumer)
+            for consumer in CONSUMERS
+            if consumer in set(stage or CONSUMERS)
+        ]
+        serve(lambda stop: run_workers(processors, settings, stop))
+    except ValueError as error:
+        typer.echo(f"error: {error}", err=True)
+        raise typer.Exit(2) from error
+    finally:
+        services.close()
+
+
+@events_app.command("status")
+def event_status() -> None:
+    """Print outbox, delivery, and dead-letter counts as JSON."""
+
+    from ragforge.events.dead_letters import DeadLetterQueue
+
+    settings = get_settings()
+    with traced("events-status", settings):
+        engine = make_engine(settings)
+        try:
+            found = DeadLetterQueue(engine).status()
+        finally:
+            engine.dispose()
+    typer.echo(found.model_dump_json())
+
+
+@events_app.command("dead-letters")
+def list_dead_letters(
+    dead_letter_status: Annotated[
+        str, typer.Option("--status", help="open, replayed, discarded, or all")
+    ] = "open",
+    consumer: str | None = None,
+    event_type: str | None = None,
+    error_type: str | None = None,
+    document_id: Annotated[UUID | None, typer.Option("--document")] = None,
+    correlation_id: UUID | None = None,
+    limit: Annotated[int, typer.Option(min=1, max=500)] = 100,
+) -> None:
+    """Print dead letters with their failure context, one JSON line each, oldest first."""
+
+    from ragforge.events.dead_letters import DeadLetterFilter, DeadLetterQueue
+
+    if dead_letter_status not in ("open", "replayed", "discarded", "all"):
+        typer.echo("error: --status is open, replayed, discarded, or all", err=True)
+        raise typer.Exit(2)
+    settings = get_settings()
+    with traced("events-dead-letters", settings):
+        engine = make_engine(settings)
+        try:
+            found = DeadLetterQueue(engine).list(
+                DeadLetterFilter(
+                    consumer=consumer,
+                    event_type=event_type,
+                    error_type=error_type,
+                    document_id=document_id,
+                    correlation_id=correlation_id,
+                ),
+                None if dead_letter_status == "all" else dead_letter_status,  # type: ignore[arg-type]
+                limit,
+            )
+        finally:
+            engine.dispose()
+    for letter in found:
+        typer.echo(letter.model_dump_json())
+
+
+@events_app.command("replay")
+def replay_dead_letters(
+    dead_letter_ids: Annotated[list[UUID] | None, typer.Argument()] = None,
+    consumer: str | None = None,
+    event_type: str | None = None,
+    error_type: str | None = None,
+    document_id: Annotated[UUID | None, typer.Option("--document")] = None,
+    every: Annotated[bool, typer.Option("--all", help="Every open dead letter")] = False,
+    limit: Annotated[int, typer.Option(min=1, max=500)] = 100,
+    note: str | None = None,
+) -> None:
+    """Replay dead letters by ID or by filter, to the consumer that failed them only.
+
+    Prints the ID of each dead letter replayed. Unreadable messages cannot be replayed.
+    """
+
+    from ragforge.events.dead_letters import DeadLetterFilter, DeadLetterQueue
+
+    where = DeadLetterFilter(
+        consumer=consumer, event_type=event_type, error_type=error_type, document_id=document_id
+    )
+    filtered = where != DeadLetterFilter()
+    if sum((bool(dead_letter_ids), filtered, every)) != 1:
+        typer.echo("error: give dead-letter IDs, or filters, or --all", err=True)
+        raise typer.Exit(2)
+    settings = get_settings()
+    with traced("events-replay", settings):
+        engine = make_engine(settings)
+        try:
+            queue = DeadLetterQueue(engine)
+            if dead_letter_ids:
+                replayed = [queue.replay(item, note).dead_letter_id for item in dead_letter_ids]
+            else:
+                replayed = list(queue.replay_matching(where, limit, note))
+        except (NotFoundError, ConflictError) as error:
+            typer.echo(f"error: {error}", err=True)
+            raise typer.Exit(2) from error
+        finally:
+            engine.dispose()
+    for item in replayed:
+        typer.echo(str(item))
+
+
+@events_app.command("discard")
+def discard_dead_letter(
+    dead_letter_id: UUID, note: Annotated[str, typer.Option(help="Why it needs no replay")]
+) -> None:
+    """Close one dead letter without replaying it. The record and the note are kept."""
+
+    from ragforge.events.dead_letters import DeadLetterQueue
+
+    settings = get_settings()
+    with traced("events-discard", settings):
+        engine = make_engine(settings)
+        try:
+            found = DeadLetterQueue(engine).discard(dead_letter_id, note)
+        except (NotFoundError, ConflictError, ValueError) as error:
+            typer.echo(f"error: {error}", err=True)
+            raise typer.Exit(2) from error
+        finally:
+            engine.dispose()
+    typer.echo(found.model_dump_json())
 
 
 if __name__ == "__main__":

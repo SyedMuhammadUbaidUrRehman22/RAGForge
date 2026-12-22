@@ -118,7 +118,7 @@ def test_known_stages_cover_the_pipeline() -> None:
 def test_describe_does_not_touch_the_engine() -> None:
     engine = FakeEngine()
     collector = StateCollector(engine, settings())  # type: ignore[arg-type]
-    assert len(list(collector.describe())) == 15
+    assert len(list(collector.describe())) == len(STATE_METRICS)
     assert (engine.connections, engine.statements) == (0, 0)
     registry = CollectorRegistry()
     registry.register(collector)

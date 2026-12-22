@@ -26,7 +26,7 @@ from ragforge.domain.contracts import Chunk
 from ragforge.domain.errors import ArtifactIntegrityError, ConflictError, NotFoundError
 from ragforge.processing.chunking import chunks_digest
 from ragforge.processing.chunking.service import CHUNK_COLUMNS
-from ragforge.processing.stage import Checkpoint, Outcome, run_stage, succeed
+from ragforge.processing.stage import Checkpoint, Outcome, announcement, run_stage, succeed
 from ragforge.retrieval.analyzer import DEFAULT_ANALYZER, Analyzer
 from ragforge.storage.database import make_engine
 from ragforge.storage.garbage import share_content
@@ -199,7 +199,15 @@ class LexicalIndexService:
                 )
                 outcome = "created"
             byte_count = sum(len(body.encode()) for body in texts.values())
-            succeed(connection, run, attempt, started, outcome, byte_count)
+            succeed(
+                connection,
+                run,
+                attempt,
+                started,
+                outcome,
+                byte_count,
+                announcement(self.settings, source.version_id, source.chunk_set_id),
+            )
         return outcome
 
     @staticmethod

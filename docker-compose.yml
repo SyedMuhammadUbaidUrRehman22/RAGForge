@@ -58,6 +58,32 @@ services:
       timeout: 5s
       retries: 10
 
+  redpanda:
+    # Redpanda v26.2.8, pinned by tag and digest. Only event-driven processing needs it. Opt in
+    # with:  docker compose --profile streaming up -d --wait
+    # Clients on the host use localhost:19092; containers use redpanda:9092. One node with no
+    # authentication: do not expose it beyond localhost as configured.
+    image: redpandadata/redpanda:v26.2.8@sha256:4c1941bf2ed85373bca4fc1a290b0462738e0ef2369c018ef006e56461f77f5d
+    profiles: ["streaming"]
+    command:
+      - redpanda
+      - start
+      - --mode=dev-container
+      - --smp=1
+      - --memory=512M
+      - --reserve-memory=0M
+      - --kafka-addr=internal://0.0.0.0:9092,external://0.0.0.0:19092
+      - --advertise-kafka-addr=internal://redpanda:9092,external://localhost:19092
+    ports:
+      - "127.0.0.1:19092:19092"
+    volumes:
+      - redpanda_data:/var/lib/redpanda/data
+    healthcheck:
+      test: ["CMD-SHELL", "rpk cluster health --exit-when-healthy"]
+      interval: 5s
+      timeout: 10s
+      retries: 20
+
   # Observability stack. Opt in with:  docker compose --profile observability up -d --wait
   # The default `docker compose up` and CI's `up -d --wait minio qdrant` do not start it.
   # Images are pinned by tag and digest (like MinIO above), because floating tags broke CI
@@ -156,6 +182,7 @@ volumes:
   postgres_data:
   minio_data:
   qdrant_data:
+  redpanda_data:
   prometheus_data:
   alertmanager_data:
   grafana_data:
